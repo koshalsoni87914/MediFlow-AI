@@ -63,3 +63,16 @@ Open [http://localhost:5173](http://localhost:5173) in your browser.
 cd backend
 .\venv\Scripts\python.exe -m pytest
 ```
+
+### Database Seeding
+
+Requires `MONGODB_URI` to be configured in `backend/.env`.
+
+```powershell
+cd backend
+# Demo scenario (8 facilities, 30 medicines, 18 months consumption)
+.\venv\Scripts\python.exe scripts/seed.py --scenario demo --confirm-reset
+
+# PRD acceptance test scenario (Facilities A, B, C and Medicine X)
+.\venv\Scripts\python.exe scripts/seed.py --scenario acceptance --confirm-reset
+```
