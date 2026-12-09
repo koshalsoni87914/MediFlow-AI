@@ -268,9 +268,9 @@ export function TransfersPage() {
                       </div>
                     </div>
 
-                    {/* Reason */}
+                    {/* Plain-language explanation */}
                     <p className="rounded-lg border border-slate-100 bg-slate-50/70 p-3 text-xs leading-relaxed text-slate-700">
-                      {item.reason}
+                      {item.explanation || item.reason}
                     </p>
 
                     {/* Audit history */}

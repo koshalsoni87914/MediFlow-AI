@@ -11,6 +11,7 @@ class Settings(BaseSettings):
     JWT_EXPIRE_MINUTES: int = 480
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-2.5-flash"
+    GEMINI_TIMEOUT_SECONDS: float = 10.0
     FRONTEND_ORIGIN: str = "http://localhost:5173"
 
     model_config = SettingsConfigDict(

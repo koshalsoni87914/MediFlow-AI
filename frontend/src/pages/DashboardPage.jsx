@@ -300,7 +300,14 @@ export function DashboardPage() {
                               <span className="text-slate-400">0</span>
                             )}
                           </td>
-                          <td className="px-4 py-3 text-xs text-slate-600">{item.action_type}</td>
+                          <td className="px-4 py-3 text-xs text-slate-600">
+                            <p className="font-medium text-slate-800">{item.action_type}</p>
+                            {item.explanation && (
+                              <p className="mt-0.5 max-w-xs text-[11px] leading-snug text-slate-500">
+                                {item.explanation}
+                              </p>
+                            )}
+                          </td>
                           <td className="px-4 py-3 text-right">
                             <Link
                               to={`/medicines/${item.facility_id}/${item.medicine_id}`}
@@ -339,7 +346,7 @@ export function DashboardPage() {
                         />
                       </div>
 
-                      <p className="text-xs text-slate-600">{item.summary}</p>
+                      <p className="text-xs text-slate-600">{item.explanation || item.summary}</p>
 
                       <div className="flex items-center justify-between text-xs text-slate-500">
                         <span>Stockout: {item.stockout_date || 'Beyond 60d'}</span>

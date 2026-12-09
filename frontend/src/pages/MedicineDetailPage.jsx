@@ -206,6 +206,18 @@ export function MedicineDetailPage() {
         </div>
       </div>
 
+      {/* Plain-language risk explanation */}
+      {detail.risk?.explanation && (
+        <section className="rounded-xl border border-teal-200 bg-teal-50/70 p-4 shadow-xs">
+          <p className="text-xs font-semibold uppercase tracking-wider text-teal-800">
+            Plain-Language Risk Explanation
+          </p>
+          <p className="mt-1.5 text-sm leading-relaxed text-slate-800">
+            {detail.risk.explanation}
+          </p>
+        </section>
+      )}
+
       {/* History & Forecast Recharts chart */}
       <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-xs">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">

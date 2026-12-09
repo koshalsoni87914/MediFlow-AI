@@ -141,6 +141,7 @@ class DashboardActionItem(BaseModel):
     usable_stock: int = Field(default=0, ge=0)
     action_type: str
     summary: str
+    explanation: str | None = None
 
 
 class DashboardResponse(BaseModel):

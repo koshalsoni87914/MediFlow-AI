@@ -267,6 +267,11 @@ export function ProcurementPage() {
                         <span>Pack: {item.pack_size || '—'}</span>
                         {item.cold_chain && <StatusBadge label="Cold Chain" tone="watch" />}
                       </div>
+                      {item.explanation && (
+                        <p className="mt-1 max-w-sm text-[11px] leading-snug text-slate-500">
+                          {item.explanation}
+                        </p>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-slate-700">
                       {item.facility_name || item.facility_id}
@@ -338,6 +343,9 @@ export function ProcurementPage() {
                     Approved inbound: <strong>{item.approved_inbound_qty}</strong>
                   </span>
                 </div>
+                {item.explanation && (
+                  <p className="text-xs leading-relaxed text-slate-600">{item.explanation}</p>
+                )}
               </div>
             ))}
           </div>

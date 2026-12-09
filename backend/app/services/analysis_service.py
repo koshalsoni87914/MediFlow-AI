@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
@@ -39,6 +40,7 @@ from app.schemas.analytics import (
     RiskResponse,
 )
 from app.services.common import find_doc_by_id
+from app.services.explanations import generate_explanation
 from app.services.forecasting import (
     DailyConsumptionPoint,
     ForecastResult,
@@ -65,6 +67,29 @@ def _to_date(value: date | datetime) -> date:
     if isinstance(value, datetime):
         return value.date()
     return value
+
+
+def _build_risk_facts(
+    *,
+    facility_name: str,
+    medicine_name: str,
+    medicine_unit: str,
+    level: RiskLevel,
+    usable_stock: int,
+    days_of_cover: float,
+    stockout_date: date | None,
+    expiry_units: int,
+) -> dict[str, Any]:
+    return {
+        "facility": facility_name,
+        "medicine": medicine_name,
+        "unit": medicine_unit,
+        "risk_level": level.value,
+        "usable_stock": usable_stock,
+        "days_of_cover": round(days_of_cover, 1),
+        "stockout_date": stockout_date.isoformat() if stockout_date else None,
+        "expiry_units": expiry_units,
+    }
 
 
 async def get_reference_today(db: AsyncDatabase) -> date:
@@ -193,9 +218,11 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
     )
 
     forecast_inserts: list[dict[str, Any]] = []
-    risk_ops: list[ReplaceOne] = []
-    procurement_inserts: list[dict[str, Any]] = []
+    risk_models: list[tuple[str, str, RiskDocument, dict[str, Any], bool]] = []
+    procurement_models: list[tuple[ProcurementDocument, dict[str, Any]]] = []
     states: list[FacilityMedicineState] = []
+    fac_name_by_id = {str(f["_id"]): str(f["name"]) for f in facilities}
+    med_by_id = {str(m["_id"]): m for m in medicines}
     risk_counts = {
         RiskLevel.CRITICAL.value: 0,
         RiskLevel.HIGH.value: 0,
@@ -285,13 +312,18 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
                 days_of_cover=risk_res.days_of_cover,
                 analyzed_at=analyzed_at,
             )
-            risk_ops.append(
-                ReplaceOne(
-                    {"facility_id": fid, "medicine_id": mid},
-                    r_doc.to_mongo(),
-                    upsert=True,
-                )
+            risk_facts = _build_risk_facts(
+                facility_name=fac_meta.name,
+                medicine_name=med_meta.name,
+                medicine_unit=med_meta.unit,
+                level=risk_res.level,
+                usable_stock=risk_res.usable_stock,
+                days_of_cover=risk_res.days_of_cover,
+                stockout_date=risk_res.stockout_date,
+                expiry_units=risk_res.expiry_units,
             )
+            use_gemini_for_risk = risk_res.level != RiskLevel.OK or risk_res.expiry_units > 0
+            risk_models.append((fid, mid, r_doc, risk_facts, use_gemini_for_risk))
 
             risk_counts[risk_res.level.value] += 1
             total_expiry_risk_units += risk_res.expiry_units
@@ -319,7 +351,20 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
                     incoming_orders_qty=proc_res.incoming_orders_qty,
                     approved_inbound_qty=proc_res.approved_inbound_qty,
                 )
-                procurement_inserts.append(p_doc.to_mongo())
+                proc_facts = {
+                    "facility": fac_meta.name,
+                    "medicine": med_meta.name,
+                    "unit": med_meta.unit,
+                    "quantity": proc_res.quantity,
+                    "pack_size": int(med["pack_size"]),
+                    "lead_time_days": med_meta.lead_time_days,
+                    "usable_stock": proc_res.usable_stock,
+                    "incoming_orders_qty": proc_res.incoming_orders_qty,
+                    "approved_inbound_qty": proc_res.approved_inbound_qty,
+                    "order_by": proc_res.order_by.isoformat(),
+                    "is_overdue": proc_res.is_overdue,
+                }
+                procurement_models.append((p_doc, proc_facts))
 
     proposals = generate_redistribution_proposals(
         states,
@@ -330,8 +375,70 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
         donor_surplus_horizon_days=cfg.donor_surplus_horizon_days,
     )
 
-    transfer_inserts: list[dict[str, Any]] = []
+    state_by_pair = {(st.facility.facility_id, st.medicine.medicine_id): st for st in states}
+    sem = asyncio.Semaphore(5)
+
+    async def _explain_limited(kind: str, facts: dict[str, Any], use_gemini: bool) -> str:
+        async with sem:
+            text, _ = await generate_explanation(kind, facts, use_gemini=use_gemini)
+            return text
+
+    risk_explanations = await asyncio.gather(
+        *[_explain_limited("risk", facts, use_gem) for _, _, _, facts, use_gem in risk_models]
+    )
+    risk_ops: list[ReplaceOne] = []
+    for (fid, mid, r_doc, _, _), exp_text in zip(risk_models, risk_explanations):
+        r_doc.explanation = exp_text
+        risk_ops.append(
+            ReplaceOne(
+                {"facility_id": fid, "medicine_id": mid},
+                r_doc.to_mongo(),
+                upsert=True,
+            )
+        )
+
+    proc_explanations = await asyncio.gather(
+        *[_explain_limited("procurement", facts, True) for _, facts in procurement_models]
+    )
+    procurement_inserts: list[dict[str, Any]] = []
+    for (p_doc, _), exp_text in zip(procurement_models, proc_explanations):
+        p_doc.explanation = exp_text
+        procurement_inserts.append(p_doc.to_mongo())
+
+    transfer_facts_list: list[dict[str, Any]] = []
     for prop in proposals:
+        med_doc = med_by_id[prop.medicine_id]
+        recv_state = state_by_pair.get((prop.to_id, prop.medicine_id))
+        transfer_facts_list.append(
+            {
+                "from_facility": fac_name_by_id.get(prop.from_id, prop.from_id),
+                "to_facility": fac_name_by_id.get(prop.to_id, prop.to_id),
+                "medicine": str(med_doc["name"]),
+                "unit": str(med_doc["unit"]),
+                "quantity": prop.quantity,
+                "distance_km": prop.distance_km,
+                "transit_days": prop.transit_days,
+                "arrival_date": prop.arrival_date.isoformat(),
+                "arrives_after_stockout": prop.arrives_after_stockout,
+                "receiver_stockout_date": (
+                    recv_state.stockout_date.isoformat()
+                    if recv_state and recv_state.stockout_date
+                    else None
+                ),
+                "uses_expiry_risk_stock": prop.uses_expiry_risk_stock,
+                "batches": [
+                    {"batch_no": line.batch_no, "quantity": line.quantity}
+                    for line in prop.batch_lines
+                ],
+            }
+        )
+
+    transfer_explanations = await asyncio.gather(
+        *[_explain_limited("transfer", facts, True) for facts in transfer_facts_list]
+    )
+
+    transfer_inserts: list[dict[str, Any]] = []
+    for prop, exp_text in zip(proposals, transfer_explanations):
         t_doc = TransferDocument(
             from_id=prop.from_id,
             to_id=prop.to_id,
@@ -348,6 +455,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
             quantity=prop.quantity,
             status=TransferStatus.PROPOSED,
             reason=prop.reason,
+            explanation=exp_text,
             history=[
                 TransferHistoryEntry(
                     status=TransferStatus.PROPOSED,
@@ -657,6 +765,7 @@ async def get_dashboard_summary(
                 usable_stock=item.usable_stock,
                 action_type=action_type,
                 summary=" · ".join(parts),
+                explanation=item.explanation,
             )
         )
 
@@ -754,6 +863,23 @@ async def recalculate_risk_for_pair(
     )
 
     analyzed_at = datetime.now(timezone.utc)
+    fac_doc = await find_doc_by_id(db[Collections.FACILITIES], facility_id)
+    fac_name = str(fac_doc["name"]) if fac_doc else facility_id
+    risk_exp, _ = await generate_explanation(
+        "risk",
+        _build_risk_facts(
+            facility_name=fac_name,
+            medicine_name=str(med_doc["name"]),
+            medicine_unit=str(med_doc["unit"]),
+            level=risk_res.level,
+            usable_stock=risk_res.usable_stock,
+            days_of_cover=risk_res.days_of_cover,
+            stockout_date=risk_res.stockout_date,
+            expiry_units=risk_res.expiry_units,
+        ),
+        use_gemini=(risk_res.level != RiskLevel.OK or risk_res.expiry_units > 0),
+    )
+
     updated_risk = RiskDocument(
         facility_id=facility_id,
         medicine_id=medicine_id,
@@ -763,6 +889,7 @@ async def recalculate_risk_for_pair(
         run_id=forecast_doc.run_id,
         days_of_cover=risk_res.days_of_cover,
         analyzed_at=analyzed_at,
+        explanation=risk_exp,
     )
     await db[Collections.RISKS].bulk_write(
         [
@@ -875,6 +1002,26 @@ async def recalculate_procurement_for_pair(
     if proc_res.quantity <= 0:
         return None
 
+    fac_doc = await find_doc_by_id(db[Collections.FACILITIES], facility_id)
+    fac_name = str(fac_doc["name"]) if fac_doc else facility_id
+    proc_exp, _ = await generate_explanation(
+        "procurement",
+        {
+            "facility": fac_name,
+            "medicine": str(med_doc["name"]),
+            "unit": str(med_doc["unit"]),
+            "quantity": proc_res.quantity,
+            "pack_size": int(med_doc["pack_size"]),
+            "lead_time_days": int(med_doc["lead_time_days"]),
+            "usable_stock": proc_res.usable_stock,
+            "incoming_orders_qty": proc_res.incoming_orders_qty,
+            "approved_inbound_qty": proc_res.approved_inbound_qty,
+            "order_by": proc_res.order_by.isoformat(),
+            "is_overdue": proc_res.is_overdue,
+        },
+        use_gemini=True,
+    )
+
     new_doc = ProcurementDocument(
         facility_id=facility_id,
         medicine_id=medicine_id,
@@ -884,6 +1031,7 @@ async def recalculate_procurement_for_pair(
         usable_stock=proc_res.usable_stock,
         incoming_orders_qty=proc_res.incoming_orders_qty,
         approved_inbound_qty=proc_res.approved_inbound_qty,
+        explanation=proc_exp,
     )
     await db[Collections.PROCUREMENT].insert_many([new_doc.to_mongo()], ordered=False)
     return new_doc
