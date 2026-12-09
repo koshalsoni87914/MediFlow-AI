@@ -13,6 +13,16 @@ class Settings(BaseSettings):
     GEMINI_MODEL: str = "gemini-2.5-flash"
     GEMINI_TIMEOUT_SECONDS: float = 10.0
     FRONTEND_ORIGIN: str = "http://localhost:5173"
+    FRONTEND_ORIGIN_REGEX: str | None = None
+
+    @property
+    def cors_origins(self) -> list[str]:
+        """Parse comma-separated FRONTEND_ORIGIN values and strip trailing slashes."""
+        return [
+            origin.strip().rstrip("/")
+            for origin in self.FRONTEND_ORIGIN.split(",")
+            if origin.strip()
+        ]
 
     model_config = SettingsConfigDict(
         env_file=".env",

@@ -2,6 +2,7 @@ from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
 
+from app.core.config import Settings
 from app.core.database import mongo_manager
 from app.main import app
 
@@ -79,3 +80,13 @@ def test_health_endpoint_disconnected(monkeypatch) -> None:
     assert data["database"]["configured"] is True
     assert data["database"]["status"] == "disconnected"
     assert data["database"]["detail"] == "ServerSelectionTimeoutError"
+
+
+def test_cors_origins_parses_multiple_and_strips_trailing_slash() -> None:
+    cfg = Settings(
+        FRONTEND_ORIGIN=" https://mediflow-ai.vercel.app/ , http://localhost:5173/ ",
+    )
+    assert cfg.cors_origins == [
+        "https://mediflow-ai.vercel.app",
+        "http://localhost:5173",
+    ]
