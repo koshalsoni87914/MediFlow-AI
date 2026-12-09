@@ -7,6 +7,8 @@ class Settings(BaseSettings):
     MONGODB_URI: str = ""
     DB_NAME: str = "mediflow_ai"
     JWT_SECRET: str = ""
+    JWT_ALGORITHM: str = "HS256"
+    JWT_EXPIRE_MINUTES: int = 480
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-2.5-flash"
     FRONTEND_ORIGIN: str = "http://localhost:5173"

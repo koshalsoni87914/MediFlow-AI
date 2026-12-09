@@ -8,6 +8,7 @@ from app.schemas.analytics import (
     SettingsResponse,
     SettingsUpdate,
 )
+from app.schemas.auth import LoginRequest, TokenPayload, TokenResponse
 from app.schemas.facilities import FacilityCreate, FacilityResponse, FacilityUpdate
 from app.schemas.health import DatabaseHealth, HealthResponse
 from app.schemas.inventory import (
@@ -40,6 +41,7 @@ __all__ = [
     "IncomingOrderCreate",
     "IncomingOrderResponse",
     "IncomingOrderUpdate",
+    "LoginRequest",
     "MedicineCreate",
     "MedicineResponse",
     "MedicineUpdate",
@@ -49,6 +51,8 @@ __all__ = [
     "RiskResponse",
     "SettingsResponse",
     "SettingsUpdate",
+    "TokenPayload",
+    "TokenResponse",
     "TransferActionRequest",
     "TransferCreate",
     "TransferResponse",

@@ -15,11 +15,10 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from pwdlib import PasswordHash
-
 from app.core.config import settings
 from app.core.database import mongo_manager
 from app.core.indexes import Collections, ensure_indexes
+from app.core.security import hash_password, password_hasher
 from app.models import (
     BatchDocument,
     ConsumptionDocument,
@@ -36,8 +35,6 @@ FIXED_SEED = 42
 DEMO_PASSWORD = "DemoPass123!"
 DEMO_MONTHS_DAYS = 548  # ~18 months of daily records
 ACCEPTANCE_HISTORY_DAYS = 60  # multiple of 4 and >= 28-day moving average window
-
-password_hasher = PasswordHash.recommended()
 
 
 def _make_id(prefix_hex: str, index: int) -> str:
@@ -148,7 +145,7 @@ def build_demo_dataset(reference_today: date | None = None, seed: int = FIXED_SE
     """Build deterministic demo dataset (8 facilities, 30 medicines, 18 months consumption)."""
     today = reference_today or date.today()
     rng = random.Random(seed)
-    hashed_pw = password_hasher.hash(DEMO_PASSWORD)
+    hashed_pw = hash_password(DEMO_PASSWORD)
 
     facilities: list[FacilityDocument] = []
     fac_scales: dict[str, float] = {}
@@ -399,7 +396,7 @@ def build_demo_dataset(reference_today: date | None = None, seed: int = FIXED_SE
 def build_acceptance_dataset(reference_today: date | None = None) -> SeedDataset:
     """Build exact PRD Page 7 acceptance test dataset (Facilities A, B, C and Medicine X)."""
     today = reference_today or date.today()
-    hashed_pw = password_hasher.hash(DEMO_PASSWORD)
+    hashed_pw = hash_password(DEMO_PASSWORD)
 
     # Coordinates anchored at A=(28.6139, 77.2090):
     # B is ~12.0 km north (+0.1079 deg lat)
