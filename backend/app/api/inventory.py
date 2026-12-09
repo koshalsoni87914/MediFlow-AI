@@ -24,12 +24,15 @@ from app.schemas import (
     PaginatedResponse,
     StockUpdateRequest,
 )
+from app.services.analysis_service import get_reference_today
 from app.services.common import find_doc_by_id, paginate_query
 from app.services.inventory_service import (
     process_consumption_csv,
     process_inventory_csv,
     update_batch_stock_atomically,
 )
+
+MAX_CSV_BYTES = 10 * 1024 * 1024  # 10 MB limit for CSV uploads
 
 router = APIRouter(tags=["inventory"])
 
@@ -58,7 +61,8 @@ async def list_inventory(
         query["quantity"] = {"$gt": 0}
 
     if expiring_within_days is not None:
-        cutoff = date.today() + timedelta(days=expiring_within_days)
+        ref_today = await get_reference_today(db)
+        cutoff = ref_today + timedelta(days=expiring_within_days)
         query["expiry_date"] = {
             "$lte": datetime(cutoff.year, cutoff.month, cutoff.day, 23, 59, 59, tzinfo=timezone.utc)
         }
@@ -189,6 +193,11 @@ async def upload_inventory_csv(
 ) -> CsvUploadResponse:
     """Upload batch inventory CSV with row-level validation and idempotent upsert."""
     content = await file.read()
+    if len(content) > MAX_CSV_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="CSV file exceeds maximum allowed size of 10 MB",
+        )
     return await process_inventory_csv(db, current_user, content)
 
 
@@ -200,4 +209,9 @@ async def upload_consumption_csv(
 ) -> CsvUploadResponse:
     """Upload daily consumption CSV with row-level validation and idempotent upsert."""
     content = await file.read()
+    if len(content) > MAX_CSV_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="CSV file exceeds maximum allowed size of 10 MB",
+        )
     return await process_consumption_csv(db, current_user, content)

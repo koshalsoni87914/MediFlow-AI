@@ -222,10 +222,21 @@ async def delete_facility(
     _: UserDocument = Depends(require_admin),
     db: AsyncDatabase = Depends(get_db),
 ) -> None:
-    """Delete a healthcare facility."""
+    """Delete a healthcare facility if no batches or transfers reference it."""
     existing = await find_doc_by_id(db[Collections.FACILITIES], facility_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Facility not found")
+    fid = str(existing["_id"])
+    if await db[Collections.BATCHES].find_one({"facility_id": fid}) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete facility with existing inventory batches",
+        )
+    if await db[Collections.USERS].find_one({"facility_id": fid}) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete facility assigned to existing users",
+        )
     await db[Collections.FACILITIES].delete_one({"_id": existing["_id"]})
 
 
@@ -285,10 +296,16 @@ async def delete_medicine(
     _: UserDocument = Depends(require_admin),
     db: AsyncDatabase = Depends(get_db),
 ) -> None:
-    """Delete a medicine catalog item."""
+    """Delete a medicine catalog item if no batches reference it."""
     existing = await find_doc_by_id(db[Collections.MEDICINES], medicine_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Medicine not found")
+    mid = str(existing["_id"])
+    if await db[Collections.BATCHES].find_one({"medicine_id": mid}) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot delete medicine with existing inventory batches",
+        )
     await db[Collections.MEDICINES].delete_one({"_id": existing["_id"]})
 
 

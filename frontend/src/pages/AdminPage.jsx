@@ -271,7 +271,7 @@ export function AdminPage() {
           <EmptyState title="No users found" />
         ) : (
           <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
-            <div className="overflow-x-auto">
+            <div className="hidden overflow-x-auto md:block">
               <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
                 <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
                   <tr>
@@ -293,7 +293,7 @@ export function AdminPage() {
                       <td className="px-4 py-3 text-slate-600">
                         {u.facility_id ? facilityMap[u.facility_id] || u.facility_id : 'All'}
                       </td>
-                      <td className="px-4 py-3 text-right space-x-2">
+                      <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
                         <button
                           type="button"
                           onClick={() => openUserModal(u)}
@@ -315,6 +315,39 @@ export function AdminPage() {
                 </tbody>
               </table>
             </div>
+            <div className="divide-y divide-slate-200 md:hidden">
+              {users.map((u) => (
+                <div key={u._id} className="space-y-2 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-semibold text-slate-900">{u.name}</p>
+                      <p className="text-xs text-slate-500">{u.email}</p>
+                    </div>
+                    <StatusBadge label={ROLE_LABELS[u.role] || u.role} tone="info" />
+                  </div>
+                  <div className="flex items-center justify-between text-xs text-slate-600">
+                    <span>{u.facility_id ? facilityMap[u.facility_id] || u.facility_id : 'All facilities'}</span>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => openUserModal(u)}
+                        className="rounded-lg border border-slate-300 px-2.5 py-1 font-semibold text-slate-700"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        disabled={u._id === currentUser?._id}
+                        onClick={() => handleDelete('user', u._id)}
+                        className="rounded-lg border border-rose-200 px-2.5 py-1 font-semibold text-rose-700 disabled:opacity-40"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         )
       ) : activeTab === 'facilities' ? (
@@ -322,7 +355,7 @@ export function AdminPage() {
           <EmptyState title="No facilities found" />
         ) : (
           <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
-            <div className="overflow-x-auto">
+            <div className="hidden overflow-x-auto md:block">
               <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
                 <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
                   <tr>
@@ -347,7 +380,7 @@ export function AdminPage() {
                           tone={f.has_cold_storage ? 'watch' : 'neutral'}
                         />
                       </td>
-                      <td className="px-4 py-3 text-right space-x-2">
+                      <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
                         <button
                           type="button"
                           onClick={() => openFacilityModal(f)}
@@ -368,13 +401,47 @@ export function AdminPage() {
                 </tbody>
               </table>
             </div>
+            <div className="divide-y divide-slate-200 md:hidden">
+              {facilities.map((f) => (
+                <div key={f._id} className="space-y-2 p-4">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <p className="font-semibold text-slate-900">{f.name}</p>
+                      <p className="text-xs capitalize text-slate-500">
+                        {f.type} · {f.latitude.toFixed(4)}, {f.longitude.toFixed(4)}
+                      </p>
+                    </div>
+                    <StatusBadge
+                      label={f.has_cold_storage ? 'Cold Storage' : 'Ambient Only'}
+                      tone={f.has_cold_storage ? 'watch' : 'neutral'}
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => openFacilityModal(f)}
+                      className="rounded-lg border border-slate-300 px-2.5 py-1 font-semibold text-slate-700"
+                    >
+                      Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDelete('facility', f._id)}
+                      className="rounded-lg border border-rose-200 px-2.5 py-1 font-semibold text-rose-700"
+                    >
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
         )
       ) : medicines.length === 0 ? (
         <EmptyState title="No medicines found" />
       ) : (
         <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-xs">
-          <div className="overflow-x-auto">
+          <div className="hidden overflow-x-auto md:block">
             <table className="min-w-full divide-y divide-slate-200 text-left text-sm">
               <thead className="bg-slate-50 text-xs font-semibold uppercase tracking-wider text-slate-500">
                 <tr>
@@ -401,7 +468,7 @@ export function AdminPage() {
                         tone={m.cold_chain ? 'watch' : 'neutral'}
                       />
                     </td>
-                    <td className="px-4 py-3 text-right space-x-2">
+                    <td className="px-4 py-3 text-right whitespace-nowrap space-x-2">
                       <button
                         type="button"
                         onClick={() => openMedicineModal(m)}
@@ -421,6 +488,40 @@ export function AdminPage() {
                 ))}
               </tbody>
             </table>
+          </div>
+          <div className="divide-y divide-slate-200 md:hidden">
+            {medicines.map((m) => (
+              <div key={m._id} className="space-y-2 p-4">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <p className="font-semibold text-slate-900">{m.name}</p>
+                    <p className="text-xs text-slate-500">
+                      {m.form} ({m.unit}) · Pack {m.pack_size} · Lead {m.lead_time_days}d
+                    </p>
+                  </div>
+                  <StatusBadge
+                    label={m.cold_chain ? 'Cold Chain' : 'Ambient'}
+                    tone={m.cold_chain ? 'watch' : 'neutral'}
+                  />
+                </div>
+                <div className="flex justify-end gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => openMedicineModal(m)}
+                    className="rounded-lg border border-slate-300 px-2.5 py-1 font-semibold text-slate-700"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDelete('medicine', m._id)}
+                    className="rounded-lg border border-rose-200 px-2.5 py-1 font-semibold text-rose-700"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+            ))}
           </div>
         </div>
       )}
@@ -537,7 +638,7 @@ export function AdminPage() {
                     min={-90}
                     max={90}
                     required
-                    value={formState.latitude || ''}
+                    value={formState.latitude ?? ''}
                     onChange={(e) => setFormState((p) => ({ ...p, latitude: e.target.value }))}
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                   />
@@ -550,7 +651,7 @@ export function AdminPage() {
                     min={-180}
                     max={180}
                     required
-                    value={formState.longitude || ''}
+                    value={formState.longitude ?? ''}
                     onChange={(e) => setFormState((p) => ({ ...p, longitude: e.target.value }))}
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                   />
@@ -611,7 +712,7 @@ export function AdminPage() {
                     type="number"
                     min={1}
                     required
-                    value={formState.pack_size || ''}
+                    value={formState.pack_size ?? ''}
                     onChange={(e) => setFormState((p) => ({ ...p, pack_size: e.target.value }))}
                     className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                   />
@@ -624,7 +725,7 @@ export function AdminPage() {
                     type="number"
                     min={0}
                     required
-                    value={formState.lead_time_days || ''}
+                    value={formState.lead_time_days ?? ''}
                     onChange={(e) =>
                       setFormState((p) => ({ ...p, lead_time_days: e.target.value }))
                     }

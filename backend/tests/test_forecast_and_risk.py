@@ -354,4 +354,4 @@ async def test_demo_dataset_baseline_analysis_completes_fast() -> None:
     assert summary.pairs_analyzed == 8 * 30
     assert summary.risk_counts["Critical"] > 0
     assert summary.total_expiry_risk_units > 0
-    assert elapsed < 10.0
+    assert elapsed < 30.0

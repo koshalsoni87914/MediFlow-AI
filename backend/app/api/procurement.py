@@ -38,6 +38,13 @@ async def get_procurement(
     return PaginatedResponse(items=items, total=total, page=page, page_size=page_size, pages=pages)
 
 
+def _csv_safe(value: object) -> object:
+    """Prevent spreadsheet formula injection on exported text cells."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return f"'{value}"
+    return value
+
+
 @router.get("/procurement/export")
 async def export_procurement_csv(
     facility_id: str | None = Query(default=None),
@@ -78,10 +85,10 @@ async def export_procurement_csv(
     for item in items:
         writer.writerow(
             [
-                item.facility_name or item.facility_id,
-                item.medicine_name or item.medicine_id,
+                _csv_safe(item.facility_name or item.facility_id),
+                _csv_safe(item.medicine_name or item.medicine_id),
                 item.quantity,
-                item.medicine_unit or "",
+                _csv_safe(item.medicine_unit or ""),
                 item.pack_size or "",
                 item.lead_time_days if item.lead_time_days is not None else "",
                 item.order_by.isoformat(),

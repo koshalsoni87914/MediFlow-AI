@@ -64,6 +64,8 @@ def _matches(doc: dict[str, Any], query: dict[str, Any]) -> bool:
                 return False
             if "$gte" in cond and (val is None or not (val >= cond["$gte"])):
                 return False
+            if "$lte" in cond and (val is None or not (val <= cond["$lte"])):
+                return False
             if "$in" in cond and val not in cond["$in"]:
                 return False
         elif val != cond:
@@ -78,6 +80,10 @@ class TxCursor:
     def sort(self, spec: list[tuple[str, int]]) -> "TxCursor":
         for field, direction in reversed(spec):
             self._docs.sort(key=lambda d: (d.get(field) is not None, d.get(field)), reverse=(direction < 0))
+        return self
+
+    def skip(self, count: int) -> "TxCursor":
+        self._docs = self._docs[count:]
         return self
 
     def limit(self, n: int) -> "TxCursor":
