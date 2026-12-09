@@ -18,6 +18,9 @@ from app.models import (
     RiskDocument,
     RiskLevel,
     SettingsDocument,
+    TransferBatchLine,
+    TransferDocument,
+    TransferHistoryEntry,
     TransferStatus,
     UserDocument,
 )
@@ -35,6 +38,12 @@ from app.schemas.analytics import (
 )
 from app.services.common import find_doc_by_id
 from app.services.forecasting import DailyConsumptionPoint, baseline_moving_average_forecast
+from app.services.redistribution import (
+    FacilityMedicineState,
+    FacilityMeta,
+    MedicineMeta,
+    generate_redistribution_proposals,
+)
 from app.services.risk import IncomingStockLot, StockBatchLot, simulate_fefo_risk
 
 RISK_SEVERITY_ORDER: dict[str, int] = {
@@ -97,12 +106,16 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
 
     batch_docs = await db[Collections.BATCHES].find({}).to_list(length=None)
     batches_by_pair: dict[tuple[str, str], list[StockBatchLot]] = {}
+    batch_id_lookup: dict[tuple[str, str, str], str] = {}
     for doc in batch_docs:
         usable = max(0, int(doc["quantity"]) - int(doc.get("reserved", 0)))
-        key = (str(doc["facility_id"]), str(doc["medicine_id"]))
-        batches_by_pair.setdefault(key, []).append(
+        fid_s = str(doc["facility_id"])
+        mid_s = str(doc["medicine_id"])
+        bno = str(doc["batch_no"])
+        batch_id_lookup[(fid_s, mid_s, bno)] = str(doc["_id"])
+        batches_by_pair.setdefault((fid_s, mid_s), []).append(
             StockBatchLot(
-                batch_no=str(doc["batch_no"]),
+                batch_no=bno,
                 usable_quantity=float(usable),
                 expiry_date=_to_date(doc["expiry_date"]),
             )
@@ -125,10 +138,43 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
             )
         )
 
+    # Confirmed inbound transfers (approved or dispatched) count as incoming stock at receiver
+    active_transfer_statuses = {
+        TransferStatus.APPROVED.value,
+        TransferStatus.DISPATCHED.value,
+    }
+    existing_transfers = await db[Collections.TRANSFERS].find({}).to_list(length=None)
+    inbound_transfers_by_pair: dict[tuple[str, str], list[IncomingStockLot]] = {}
+    for tr in existing_transfers:
+        if tr.get("status") not in active_transfer_statuses:
+            continue
+        key = (str(tr["to_id"]), str(tr["medicine_id"]))
+        arr_raw = tr.get("arrival_date")
+        arr_date = _to_date(arr_raw) if arr_raw else (reference_today + timedelta(days=1))
+        lines = tr.get("batch_lines") or []
+        if lines:
+            for line in lines:
+                exp_raw = line.get("expiry_date")
+                inbound_transfers_by_pair.setdefault(key, []).append(
+                    IncomingStockLot(
+                        quantity=float(line["quantity"]),
+                        expected_date=arr_date,
+                        expiry_date=_to_date(exp_raw) if exp_raw else None,
+                    )
+                )
+        else:
+            inbound_transfers_by_pair.setdefault(key, []).append(
+                IncomingStockLot(
+                    quantity=float(tr["quantity"]),
+                    expected_date=arr_date,
+                )
+            )
+
     analyzed_at = datetime.now(timezone.utc)
     run_id = f"run-{analyzed_at.strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:6]}"
     forecast_inserts: list[dict[str, Any]] = []
     risk_ops: list[ReplaceOne] = []
+    states: list[FacilityMedicineState] = []
     risk_counts = {
         RiskLevel.CRITICAL.value: 0,
         RiskLevel.HIGH.value: 0,
@@ -139,23 +185,60 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
 
     for fac in facilities:
         fid = str(fac["_id"])
+        fac_meta = FacilityMeta(
+            facility_id=fid,
+            name=str(fac["name"]),
+            latitude=float(fac["latitude"]),
+            longitude=float(fac["longitude"]),
+            has_cold_storage=bool(fac.get("has_cold_storage", False)),
+        )
         for med in medicines:
             mid = str(med["_id"])
+            med_meta = MedicineMeta(
+                medicine_id=mid,
+                name=str(med["name"]),
+                unit=str(med["unit"]),
+                cold_chain=bool(med.get("cold_chain", False)),
+                lead_time_days=int(med["lead_time_days"]),
+            )
             pair_key = (fid, mid)
 
             history = cons_by_pair.get(pair_key, [])
             lots = batches_by_pair.get(pair_key, [])
-            incoming = orders_by_pair.get(pair_key, [])
+            incoming_orders = orders_by_pair.get(pair_key, [])
+            inbound_confirmed = inbound_transfers_by_pair.get(pair_key, [])
 
             forecast_res = baseline_moving_average_forecast(history, reference_today)
             risk_res = simulate_fefo_risk(
                 lots,
                 forecast_res.daily_values,
                 reference_today,
-                lead_time_days=int(med["lead_time_days"]),
-                incoming_lots=incoming,
+                lead_time_days=med_meta.lead_time_days,
+                incoming_lots=[*incoming_orders, *inbound_confirmed],
                 critical_days=cfg.critical_days,
                 watch_buffer_days=cfg.watch_buffer_days,
+            )
+
+            states.append(
+                FacilityMedicineState(
+                    facility=fac_meta,
+                    medicine=med_meta,
+                    daily_demand=list(forecast_res.daily_values),
+                    batches=[
+                        StockBatchLot(
+                            batch_no=b.batch_no,
+                            usable_quantity=b.usable_quantity,
+                            expiry_date=b.expiry_date,
+                        )
+                        for b in lots
+                    ],
+                    incoming_lots=list(incoming_orders),
+                    risk_level=risk_res.level,
+                    stockout_date=risk_res.stockout_date,
+                    expiry_units=risk_res.expiry_units,
+                    days_of_cover=risk_res.days_of_cover,
+                    inbound_transfers=list(inbound_confirmed),
+                )
             )
 
             f_doc = ForecastDocument(
@@ -189,10 +272,57 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
             risk_counts[risk_res.level.value] += 1
             total_expiry_risk_units += risk_res.expiry_units
 
+    proposals = generate_redistribution_proposals(
+        states,
+        reference_today,
+        safety_days=cfg.safety_days,
+        max_distance_km=cfg.max_distance_km,
+        min_shelf_life_days=cfg.min_shelf_life_days,
+        donor_surplus_horizon_days=cfg.donor_surplus_horizon_days,
+    )
+
+    transfer_inserts: list[dict[str, Any]] = []
+    for prop in proposals:
+        t_doc = TransferDocument(
+            from_id=prop.from_id,
+            to_id=prop.to_id,
+            medicine_id=prop.medicine_id,
+            batch_lines=[
+                TransferBatchLine(
+                    batch_id=batch_id_lookup.get((prop.from_id, prop.medicine_id, line.batch_no)),
+                    batch_no=line.batch_no,
+                    quantity=line.quantity,
+                    expiry_date=line.expiry_date,
+                )
+                for line in prop.batch_lines
+            ],
+            quantity=prop.quantity,
+            status=TransferStatus.PROPOSED,
+            reason=prop.reason,
+            history=[
+                TransferHistoryEntry(
+                    status=TransferStatus.PROPOSED,
+                    note="Generated by analysis run",
+                    timestamp=analyzed_at,
+                )
+            ],
+            run_id=run_id,
+            distance_km=prop.distance_km,
+            transit_days=prop.transit_days,
+            arrival_date=prop.arrival_date,
+            arrives_after_stockout=prop.arrives_after_stockout,
+        )
+        transfer_inserts.append(t_doc.to_mongo())
+
     if forecast_inserts:
         await db[Collections.FORECASTS].insert_many(forecast_inserts, ordered=False)
     if risk_ops:
         await db[Collections.RISKS].bulk_write(risk_ops, ordered=False)
+
+    # Re-running analysis replaces ONLY open proposals without touching approved/dispatched/etc.
+    await db[Collections.TRANSFERS].delete_many({"status": TransferStatus.PROPOSED.value})
+    if transfer_inserts:
+        await db[Collections.TRANSFERS].insert_many(transfer_inserts, ordered=False)
 
     duration_ms = int((time.perf_counter() - started) * 1000)
     return AnalysisRunResponse(
@@ -202,6 +332,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
         pairs_analyzed=len(forecast_inserts),
         risk_counts=risk_counts,
         total_expiry_risk_units=total_expiry_risk_units,
+        transfers_proposed=len(transfer_inserts),
         duration_ms=duration_ms,
     )
 

@@ -185,6 +185,9 @@ class LocalCollection:
                 copy_d["_id"] = str(ObjectId())
             self.docs.append(copy_d)
 
+    async def delete_many(self, query: dict[str, Any]) -> None:
+        self.docs = [d for d in self.docs if not self._matches(d, query)]
+
     async def bulk_write(self, ops: list[Any], ordered: bool = False) -> None:
         for op in ops:
             filt = op._filter
@@ -305,7 +308,7 @@ def test_acceptance_scenario_end_to_end_via_api(monkeypatch) -> None:
             dash = dash_resp.json()
             assert dash["critical_shortages"] == 1
             assert dash["units_at_expiry_risk"] == 30
-            assert dash["pending_approvals"] == 0
+            assert dash["pending_approvals"] == 1
             assert dash["last_run_id"] == run_data["run_id"]
             assert dash["last_run_at"] is not None
             assert len(dash["ranked_actions"]) == 3

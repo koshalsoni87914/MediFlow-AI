@@ -72,6 +72,7 @@ class AnalysisRunResponse(BaseModel):
     pairs_analyzed: int = Field(ge=0)
     risk_counts: dict[str, int]
     total_expiry_risk_units: int = Field(ge=0)
+    transfers_proposed: int = Field(default=0, ge=0)
     duration_ms: int = Field(ge=0)
 
 
