@@ -130,7 +130,10 @@ export function DashboardPage() {
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm text-emerald-900">
           Analysis <code className="font-mono text-xs">{runResult.run_id}</code> completed in{' '}
           <strong>{runResult.duration_ms} ms</strong> · Evaluated{' '}
-          <strong>{runResult.pairs_analyzed}</strong> facility-medicine pairs.
+          <strong>{runResult.pairs_analyzed}</strong> pairs (
+          {runResult.model_counts?.xgboost || 0} XGBoost,{' '}
+          {runResult.model_counts?.moving_average_28d || 0} Baseline) ·{' '}
+          <strong>{runResult.transfers_proposed || 0}</strong> proposals generated.
         </div>
       )}
 

@@ -175,15 +175,34 @@ export function MedicineDetailPage() {
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
-          <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
-            Forecast Model
-          </p>
-          <p className="mt-2 text-base font-bold text-slate-900">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs font-semibold uppercase tracking-wider text-slate-500">
+              Forecast Model
+            </p>
+            <StatusBadge
+              label={detail.forecast.model === 'xgboost' ? 'XGBoost' : 'Baseline MA'}
+              tone={detail.forecast.model === 'xgboost' ? 'info' : 'neutral'}
+            />
+          </div>
+          <p className="mt-2 text-sm font-bold text-slate-900">
             {detail.forecast.model}
           </p>
-          <p className="mt-1 text-xs text-slate-500">
-            30d WAPE: <strong>{(detail.forecast.error * 100).toFixed(1)}%</strong>
-          </p>
+          <div className="mt-1.5 space-y-0.5 text-xs text-slate-600">
+            <p>
+              28d MA WAPE:{' '}
+              <strong>
+                {((detail.forecast.baseline_error ?? detail.forecast.error) * 100).toFixed(2)}%
+              </strong>
+            </p>
+            <p>
+              XGBoost WAPE:{' '}
+              <strong>
+                {detail.forecast.xgboost_error != null
+                  ? `${(detail.forecast.xgboost_error * 100).toFixed(2)}%`
+                  : 'N/A (history too short)'}
+              </strong>
+            </p>
+          </div>
         </div>
       </div>
 

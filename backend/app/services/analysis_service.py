@@ -37,7 +37,11 @@ from app.schemas.analytics import (
     RiskResponse,
 )
 from app.services.common import find_doc_by_id
-from app.services.forecasting import DailyConsumptionPoint, baseline_moving_average_forecast
+from app.services.forecasting import (
+    DailyConsumptionPoint,
+    ForecastResult,
+    forecast_series_batch,
+)
 from app.services.redistribution import (
     FacilityMedicineState,
     FacilityMeta,
@@ -172,6 +176,19 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
 
     analyzed_at = datetime.now(timezone.utc)
     run_id = f"run-{analyzed_at.strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:6]}"
+
+    all_pair_records: dict[tuple[str, str], list[DailyConsumptionPoint]] = {}
+    for fac in facilities:
+        fid = str(fac["_id"])
+        for med in medicines:
+            mid = str(med["_id"])
+            all_pair_records[(fid, mid)] = cons_by_pair.get((fid, mid), [])
+
+    forecasts_by_pair: dict[tuple[str, str], ForecastResult] = forecast_series_batch(
+        all_pair_records,
+        reference_today,
+    )
+
     forecast_inserts: list[dict[str, Any]] = []
     risk_ops: list[ReplaceOne] = []
     states: list[FacilityMedicineState] = []
@@ -181,6 +198,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
         RiskLevel.WATCH.value: 0,
         RiskLevel.OK.value: 0,
     }
+    model_counts: dict[str, int] = {"moving_average_28d": 0, "xgboost": 0}
     total_expiry_risk_units = 0
 
     for fac in facilities:
@@ -203,12 +221,12 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
             )
             pair_key = (fid, mid)
 
-            history = cons_by_pair.get(pair_key, [])
             lots = batches_by_pair.get(pair_key, [])
             incoming_orders = orders_by_pair.get(pair_key, [])
             inbound_confirmed = inbound_transfers_by_pair.get(pair_key, [])
 
-            forecast_res = baseline_moving_average_forecast(history, reference_today)
+            forecast_res = forecasts_by_pair[pair_key]
+            model_counts[forecast_res.model] = model_counts.get(forecast_res.model, 0) + 1
             risk_res = simulate_fefo_risk(
                 lots,
                 forecast_res.daily_values,
@@ -247,7 +265,9 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
                 run_id=run_id,
                 daily_values=forecast_res.daily_values,
                 model=forecast_res.model,
-                error=forecast_res.wape,
+                error=forecast_res.error,
+                baseline_error=forecast_res.baseline_error,
+                xgboost_error=forecast_res.xgboost_error,
             )
             forecast_inserts.append(f_doc.to_mongo())
 
@@ -331,6 +351,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
         analyzed_at=analyzed_at,
         pairs_analyzed=len(forecast_inserts),
         risk_counts=risk_counts,
+        model_counts=model_counts,
         total_expiry_risk_units=total_expiry_risk_units,
         transfers_proposed=len(transfer_inserts),
         duration_ms=duration_ms,

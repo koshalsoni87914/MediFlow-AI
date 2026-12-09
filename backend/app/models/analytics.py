@@ -14,6 +14,8 @@ class ForecastBase(BaseModel):
     daily_values: list[float]
     model: str
     error: float = Field(ge=0)
+    baseline_error: float | None = Field(default=None, ge=0)
+    xgboost_error: float | None = Field(default=None, ge=0)
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
