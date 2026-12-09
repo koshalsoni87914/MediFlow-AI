@@ -7,6 +7,7 @@ import { DashboardPage } from './pages/DashboardPage'
 import { DataSettingsPage } from './pages/DataSettingsPage'
 import { InventoryPage } from './pages/InventoryPage'
 import { LoginPage } from './pages/LoginPage'
+import { MapPage } from './pages/MapPage'
 import { MedicineDetailPage } from './pages/MedicineDetailPage'
 import { ProcurementPage } from './pages/ProcurementPage'
 import { TransfersPage } from './pages/TransfersPage'
@@ -28,6 +29,7 @@ export function App() {
             <Route path="/" element={<DashboardPage />} />
             <Route path="/inventory" element={<InventoryPage />} />
             <Route path="/transfers" element={<TransfersPage />} />
+            <Route path="/map" element={<MapPage />} />
             <Route
               path="/procurement"
               element={
