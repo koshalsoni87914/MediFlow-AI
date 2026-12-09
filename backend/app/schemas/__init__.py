@@ -34,7 +34,13 @@ from app.schemas.inventory import (
 )
 from app.schemas.medicines import MedicineCreate, MedicineResponse, MedicineUpdate
 from app.schemas.pagination import PaginatedResponse
-from app.schemas.transfers import TransferActionRequest, TransferCreate, TransferResponse
+from app.schemas.transfers import (
+    TransferAction,
+    TransferActionRequest,
+    TransferCreate,
+    TransferItemResponse,
+    TransferResponse,
+)
 from app.schemas.users import UserCreate, UserResponse, UserUpdate
 
 __all__ = [
@@ -77,8 +83,10 @@ __all__ = [
     "StockUpdateRequest",
     "TokenPayload",
     "TokenResponse",
+    "TransferAction",
     "TransferActionRequest",
     "TransferCreate",
+    "TransferItemResponse",
     "TransferResponse",
     "UserCreate",
     "UserResponse",

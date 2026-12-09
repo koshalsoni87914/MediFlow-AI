@@ -617,3 +617,106 @@ async def get_dashboard_summary(
         reference_today=reference_today,
         ranked_actions=ranked_actions,
     )
+
+
+async def recalculate_risk_for_pair(
+    db: AsyncDatabase,
+    facility_id: str,
+    medicine_id: str,
+) -> RiskDocument | None:
+    """Recalculate stockout and expiry risk for one (facility, medicine) pair after receipt."""
+    med_doc = await find_doc_by_id(db[Collections.MEDICINES], medicine_id)
+    if med_doc is None:
+        return None
+
+    latest_forecasts = (
+        await db[Collections.FORECASTS]
+        .find({"facility_id": facility_id, "medicine_id": medicine_id})
+        .sort([("run_id", -1)])
+        .limit(1)
+        .to_list(length=1)
+    )
+    if not latest_forecasts:
+        return None
+
+    forecast_doc = ForecastDocument.model_validate(latest_forecasts[0])
+    settings_doc = await db[Collections.SETTINGS].find_one({})
+    cfg = SettingsDocument.model_validate(settings_doc) if settings_doc else SettingsDocument()
+    reference_today = await get_reference_today(db)
+
+    batch_docs = await db[Collections.BATCHES].find(
+        {"facility_id": facility_id, "medicine_id": medicine_id}
+    ).to_list(length=None)
+    lots = [
+        StockBatchLot(
+            batch_no=str(b["batch_no"]),
+            usable_quantity=float(max(0, int(b["quantity"]) - int(b.get("reserved", 0)))),
+            expiry_date=_to_date(b["expiry_date"]),
+        )
+        for b in batch_docs
+    ]
+
+    active_order_statuses = {
+        IncomingOrderStatus.PENDING.value,
+        IncomingOrderStatus.IN_TRANSIT.value,
+    }
+    order_docs = await db[Collections.INCOMING_ORDERS].find(
+        {"facility_id": facility_id, "medicine_id": medicine_id}
+    ).to_list(length=None)
+    incoming_lots: list[IncomingStockLot] = [
+        IncomingStockLot(
+            quantity=float(o["quantity"]),
+            expected_date=_to_date(o["expected_date"]),
+        )
+        for o in order_docs
+        if o.get("status") in active_order_statuses
+    ]
+
+    active_transfer_statuses = {
+        TransferStatus.APPROVED.value,
+        TransferStatus.DISPATCHED.value,
+    }
+    inbound_docs = await db[Collections.TRANSFERS].find(
+        {"to_id": facility_id, "medicine_id": medicine_id}
+    ).to_list(length=None)
+    for tr in inbound_docs:
+        if tr.get("status") not in active_transfer_statuses:
+            continue
+        arr_raw = tr.get("arrival_date")
+        arr_date = _to_date(arr_raw) if arr_raw else (reference_today + timedelta(days=1))
+        incoming_lots.append(
+            IncomingStockLot(quantity=float(tr["quantity"]), expected_date=arr_date)
+        )
+
+    risk_res = simulate_fefo_risk(
+        lots,
+        forecast_doc.daily_values,
+        reference_today,
+        lead_time_days=int(med_doc["lead_time_days"]),
+        incoming_lots=incoming_lots,
+        critical_days=cfg.critical_days,
+        watch_buffer_days=cfg.watch_buffer_days,
+    )
+
+    analyzed_at = datetime.now(timezone.utc)
+    updated_risk = RiskDocument(
+        facility_id=facility_id,
+        medicine_id=medicine_id,
+        level=risk_res.level,
+        stockout_date=risk_res.stockout_date,
+        expiry_units=risk_res.expiry_units,
+        run_id=forecast_doc.run_id,
+        days_of_cover=risk_res.days_of_cover,
+        analyzed_at=analyzed_at,
+    )
+    await db[Collections.RISKS].bulk_write(
+        [
+            ReplaceOne(
+                {"facility_id": facility_id, "medicine_id": medicine_id},
+                updated_risk.to_mongo(),
+                upsert=True,
+            )
+        ],
+        ordered=False,
+    )
+    return updated_risk

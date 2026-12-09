@@ -8,6 +8,7 @@ import { DataSettingsPage } from './pages/DataSettingsPage'
 import { InventoryPage } from './pages/InventoryPage'
 import { LoginPage } from './pages/LoginPage'
 import { MedicineDetailPage } from './pages/MedicineDetailPage'
+import { TransfersPage } from './pages/TransfersPage'
 
 export function App() {
   return (
@@ -25,6 +26,7 @@ export function App() {
           >
             <Route path="/" element={<DashboardPage />} />
             <Route path="/inventory" element={<InventoryPage />} />
+            <Route path="/transfers" element={<TransfersPage />} />
             <Route path="/medicines/:facilityId/:medicineId" element={<MedicineDetailPage />} />
             <Route
               path="/data-settings"

@@ -8,6 +8,7 @@ from app.api.analysis import router as analysis_router
 from app.api.auth import router as auth_router
 from app.api.inventory import router as inventory_router
 from app.api.reference import router as reference_router
+from app.api.transfers import router as transfers_router
 from app.core.config import settings
 from app.core.database import mongo_manager
 from app.schemas.health import DatabaseHealth, HealthResponse
@@ -38,6 +39,7 @@ app.include_router(reference_router)
 app.include_router(inventory_router)
 app.include_router(admin_router)
 app.include_router(analysis_router)
+app.include_router(transfers_router)
 
 
 @app.get("/health", response_model=HealthResponse)

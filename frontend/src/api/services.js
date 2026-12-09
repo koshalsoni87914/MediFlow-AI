@@ -130,3 +130,14 @@ export async function fetchForecastDetail(facilityId, medicineId) {
   const { data } = await apiClient.get(`/forecasts/${facilityId}/${medicineId}`)
   return data
 }
+
+export async function fetchTransfers(params = {}) {
+  const { data } = await apiClient.get('/transfers', { params })
+  return data
+}
+
+export async function performTransferAction(transferId, action, note = null) {
+  const payload = note ? { note } : {}
+  const { data } = await apiClient.post(`/transfers/${transferId}/${action}`, payload)
+  return data
+}
