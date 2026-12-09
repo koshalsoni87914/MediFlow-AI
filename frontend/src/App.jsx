@@ -3,10 +3,11 @@ import { Layout } from './components/Layout'
 import { ProtectedRoute } from './components/ProtectedRoute'
 import { AuthProvider } from './context/AuthContext'
 import { AdminPage } from './pages/AdminPage'
+import { DashboardPage } from './pages/DashboardPage'
 import { DataSettingsPage } from './pages/DataSettingsPage'
 import { InventoryPage } from './pages/InventoryPage'
 import { LoginPage } from './pages/LoginPage'
-import { OverviewPage } from './pages/OverviewPage'
+import { MedicineDetailPage } from './pages/MedicineDetailPage'
 
 export function App() {
   return (
@@ -22,8 +23,9 @@ export function App() {
               </ProtectedRoute>
             }
           >
-            <Route path="/" element={<OverviewPage />} />
+            <Route path="/" element={<DashboardPage />} />
             <Route path="/inventory" element={<InventoryPage />} />
+            <Route path="/medicines/:facilityId/:medicineId" element={<MedicineDetailPage />} />
             <Route
               path="/data-settings"
               element={

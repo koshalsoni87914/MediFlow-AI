@@ -2,7 +2,7 @@ from datetime import date
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.models.common import IncomingOrderStatus
+from app.models.common import IncomingOrderStatus, RiskLevel
 from app.models.inventory import BatchBase, ConsumptionBase, IncomingOrderBase
 
 
@@ -41,6 +41,9 @@ class InventoryItemResponse(BatchResponse):
     medicine_unit: str | None = None
     cold_chain: bool = False
     days_of_cover: float | None = Field(default=None, ge=0)
+    risk_level: RiskLevel | None = None
+    stockout_date: date | None = None
+    expiry_risk_units: int | None = Field(default=None, ge=0)
 
 
 class StockUpdateRequest(BaseModel):

@@ -1,8 +1,10 @@
-from datetime import date
+from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.analytics import ForecastBase, ProcurementBase, RiskBase, SettingsBase
+from app.models.common import RiskLevel
+from app.schemas.inventory import BatchResponse
 
 
 class ForecastCreate(ForecastBase):
@@ -66,6 +68,7 @@ class AnalysisRunResponse(BaseModel):
 
     run_id: str
     reference_today: date
+    analyzed_at: datetime
     pairs_analyzed: int = Field(ge=0)
     risk_counts: dict[str, int]
     total_expiry_risk_units: int = Field(ge=0)
@@ -109,7 +112,44 @@ class ForecastDetailResponse(BaseModel):
     cold_chain: bool
     lead_time_days: int
     reference_today: date
+    usable_stock: int = Field(default=0, ge=0)
     forecast: ForecastResponse
     forecast_points: list[ForecastPoint]
     risk: RiskResponse | None = None
     history: list[ConsumptionHistoryPoint]
+    batches: list[BatchResponse] = Field(default_factory=list)
+
+
+class DashboardActionItem(BaseModel):
+    """Ranked shortage or expiry action item for the dashboard."""
+
+    rank: int = Field(ge=1)
+    facility_id: str
+    facility_name: str
+    medicine_id: str
+    medicine_name: str
+    medicine_unit: str
+    cold_chain: bool = False
+    lead_time_days: int
+    level: RiskLevel
+    stockout_date: date | None = None
+    days_of_cover: float | None = Field(default=None, ge=0)
+    expiry_units: int = Field(default=0, ge=0)
+    usable_stock: int = Field(default=0, ge=0)
+    action_type: str
+    summary: str
+
+
+class DashboardResponse(BaseModel):
+    """Summary metrics and ranked actions returned by GET /dashboard."""
+
+    critical_shortages: int = Field(ge=0)
+    high_risks: int = Field(ge=0)
+    watch_risks: int = Field(ge=0)
+    units_at_expiry_risk: int = Field(ge=0)
+    pending_approvals: int = Field(ge=0)
+    total_pairs_monitored: int = Field(ge=0)
+    last_run_id: str | None = None
+    last_run_at: datetime | None = None
+    reference_today: date | None = None
+    ranked_actions: list[DashboardActionItem] = Field(default_factory=list)

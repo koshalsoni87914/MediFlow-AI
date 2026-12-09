@@ -1,6 +1,8 @@
 from app.schemas.analytics import (
     AnalysisRunResponse,
     ConsumptionHistoryPoint,
+    DashboardActionItem,
+    DashboardResponse,
     ForecastCreate,
     ForecastDetailResponse,
     ForecastPoint,
@@ -45,6 +47,8 @@ __all__ = [
     "ConsumptionResponse",
     "CsvRowError",
     "CsvUploadResponse",
+    "DashboardActionItem",
+    "DashboardResponse",
     "DatabaseHealth",
     "FacilityCreate",
     "FacilityResponse",

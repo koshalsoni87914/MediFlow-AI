@@ -9,17 +9,24 @@ from fastapi import HTTPException, status
 from pymongo import ReplaceOne
 from pymongo.asynchronous.database import AsyncDatabase
 
+from app.api.deps import facility_scope_filter, transfer_scope_filter
 from app.core.indexes import Collections
 from app.models import (
+    BatchDocument,
     ForecastDocument,
     IncomingOrderStatus,
     RiskDocument,
     RiskLevel,
     SettingsDocument,
+    TransferStatus,
+    UserDocument,
 )
 from app.schemas.analytics import (
     AnalysisRunResponse,
+    BatchResponse,
     ConsumptionHistoryPoint,
+    DashboardActionItem,
+    DashboardResponse,
     ForecastDetailResponse,
     ForecastPoint,
     ForecastResponse,
@@ -118,7 +125,8 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
             )
         )
 
-    run_id = f"run-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:6]}"
+    analyzed_at = datetime.now(timezone.utc)
+    run_id = f"run-{analyzed_at.strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:6]}"
     forecast_inserts: list[dict[str, Any]] = []
     risk_ops: list[ReplaceOne] = []
     risk_counts = {
@@ -168,6 +176,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
                 expiry_units=risk_res.expiry_units,
                 run_id=run_id,
                 days_of_cover=risk_res.days_of_cover,
+                analyzed_at=analyzed_at,
             )
             risk_ops.append(
                 ReplaceOne(
@@ -189,6 +198,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
     return AnalysisRunResponse(
         run_id=run_id,
         reference_today=reference_today,
+        analyzed_at=analyzed_at,
         pairs_analyzed=len(forecast_inserts),
         risk_counts=risk_counts,
         total_expiry_risk_units=total_expiry_risk_units,
@@ -334,6 +344,18 @@ async def get_forecast_detail(
     history_docs.reverse()
 
     reference_today = await get_reference_today(db)
+    batch_docs = (
+        await db[Collections.BATCHES]
+        .find({"facility_id": fid, "medicine_id": mid})
+        .sort([("expiry_date", 1)])
+        .to_list(length=None)
+    )
+    batches = [
+        BatchResponse.model_validate(BatchDocument.model_validate(b).model_dump(by_alias=True))
+        for b in batch_docs
+    ]
+    usable_stock = sum(max(0, b.quantity - b.reserved) for b in batches if b.expiry_date > reference_today)
+
     forecast_points = [
         ForecastPoint(date=reference_today + timedelta(days=idx), demand=val)
         for idx, val in enumerate(forecast_doc.daily_values)
@@ -356,8 +378,111 @@ async def get_forecast_detail(
         cold_chain=bool(med_doc.get("cold_chain", False)),
         lead_time_days=int(med_doc["lead_time_days"]),
         reference_today=reference_today,
+        usable_stock=usable_stock,
         forecast=ForecastResponse.model_validate(forecast_doc.model_dump(by_alias=True)),
         forecast_points=forecast_points,
         risk=risk_resp,
         history=history_points,
+        batches=batches,
+    )
+
+
+async def get_dashboard_summary(
+    db: AsyncDatabase,
+    current_user: UserDocument,
+    *,
+    action_limit: int = 50,
+) -> DashboardResponse:
+    """Return role-scoped summary counts, last analysis run metadata, and ranked actions."""
+    risk_scope = facility_scope_filter(current_user)
+    transfer_scope = transfer_scope_filter(current_user)
+
+    items, total, _ = await list_enriched_risks(
+        db,
+        risk_scope,
+        page=1,
+        page_size=500,
+    )
+
+    critical_shortages = sum(1 for item in items if item.level == RiskLevel.CRITICAL.value)
+    high_risks = sum(1 for item in items if item.level == RiskLevel.HIGH.value)
+    watch_risks = sum(1 for item in items if item.level == RiskLevel.WATCH.value)
+    units_at_expiry_risk = sum(item.expiry_units for item in items)
+
+    pending_query: dict[str, Any] = {**transfer_scope, "status": TransferStatus.PROPOSED.value}
+    pending_approvals = await db[Collections.TRANSFERS].count_documents(pending_query)
+
+    latest_risk = (
+        await db[Collections.RISKS]
+        .find(risk_scope, {"run_id": 1, "analyzed_at": 1})
+        .sort([("analyzed_at", -1), ("run_id", -1)])
+        .limit(1)
+        .to_list(length=1)
+    )
+    last_run_id = latest_risk[0].get("run_id") if latest_risk else None
+    last_run_at = latest_risk[0].get("analyzed_at") if latest_risk else None
+    reference_today = (await get_reference_today(db)) if items else None
+
+    actionable = [
+        item
+        for item in items
+        if item.level in (RiskLevel.CRITICAL.value, RiskLevel.HIGH.value, RiskLevel.WATCH.value)
+        or item.expiry_units > 0
+    ]
+
+    ranked_actions: list[DashboardActionItem] = []
+    for idx, item in enumerate(actionable[:action_limit], start=1):
+        has_shortage = item.level in (
+            RiskLevel.CRITICAL.value,
+            RiskLevel.HIGH.value,
+            RiskLevel.WATCH.value,
+        )
+        has_expiry = item.expiry_units > 0
+
+        if has_shortage and has_expiry:
+            action_type = "Shortage & Expiry"
+        elif has_shortage:
+            action_type = "Shortage Risk"
+        else:
+            action_type = "Expiry Risk"
+
+        unit = item.medicine_unit or "units"
+        parts: list[str] = []
+        if has_shortage:
+            cover_str = f"{item.days_of_cover:.1f}d cover" if item.days_of_cover is not None else "low cover"
+            parts.append(f"{item.level}: {cover_str} ({item.usable_stock} {unit} usable)")
+        if has_expiry:
+            parts.append(f"{item.expiry_units} {unit} at expiry risk")
+
+        ranked_actions.append(
+            DashboardActionItem(
+                rank=idx,
+                facility_id=item.facility_id,
+                facility_name=item.facility_name or item.facility_id,
+                medicine_id=item.medicine_id,
+                medicine_name=item.medicine_name or item.medicine_id,
+                medicine_unit=unit,
+                cold_chain=item.cold_chain,
+                lead_time_days=item.lead_time_days or 0,
+                level=item.level,
+                stockout_date=item.stockout_date,
+                days_of_cover=item.days_of_cover,
+                expiry_units=item.expiry_units,
+                usable_stock=item.usable_stock,
+                action_type=action_type,
+                summary=" · ".join(parts),
+            )
+        )
+
+    return DashboardResponse(
+        critical_shortages=critical_shortages,
+        high_risks=high_risks,
+        watch_risks=watch_risks,
+        units_at_expiry_risk=units_at_expiry_risk,
+        pending_approvals=pending_approvals,
+        total_pairs_monitored=total,
+        last_run_id=last_run_id,
+        last_run_at=last_run_at,
+        reference_today=reference_today,
+        ranked_actions=ranked_actions,
     )

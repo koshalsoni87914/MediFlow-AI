@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { getApiErrorMessage } from '../api/client'
 import {
   createBatch,
@@ -13,6 +14,7 @@ import { LoadingState } from '../components/ui/LoadingState'
 import { Modal } from '../components/ui/Modal'
 import { Pagination } from '../components/ui/Pagination'
 import { StatusBadge } from '../components/ui/StatusBadge'
+import { formatRiskLabel, getRiskTone } from '../components/ui/riskHelpers'
 import { useAuth } from '../context/authState'
 
 const PAGE_SIZE = 20
@@ -380,7 +382,8 @@ export function InventoryPage() {
                   <th className="px-4 py-3 text-right">Reserved</th>
                   <th className="px-4 py-3 text-right">Available</th>
                   <th className="px-4 py-3">Expiry</th>
-                  <th className="px-4 py-3">Cover</th>
+                  <th className="px-4 py-3">Days of Cover</th>
+                  <th className="px-4 py-3">Risk</th>
                   {canEditStock && <th className="px-4 py-3 text-right">Action</th>}
                 </tr>
               </thead>
@@ -390,9 +393,12 @@ export function InventoryPage() {
                   return (
                     <tr key={item._id} className="hover:bg-slate-50/70">
                       <td className="px-4 py-3">
-                        <div className="font-medium text-slate-900">
+                        <Link
+                          to={`/medicines/${item.facility_id}/${item.medicine_id}`}
+                          className="font-medium text-slate-900 hover:text-teal-700"
+                        >
                           {item.medicine_name || item.medicine_id}
-                        </div>
+                        </Link>
                         <div className="mt-0.5 flex items-center gap-1.5 text-xs text-slate-500">
                           <span>{item.medicine_unit || 'units'}</span>
                           {item.cold_chain && <StatusBadge label="Cold Chain" tone="watch" />}
@@ -415,8 +421,14 @@ export function InventoryPage() {
                           <StatusBadge label={expBadge.label} tone={expBadge.tone} />
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-xs text-slate-600">
+                      <td className="px-4 py-3 text-xs font-medium text-slate-700">
                         {item.days_of_cover != null ? `${item.days_of_cover.toFixed(1)}d` : '—'}
+                      </td>
+                      <td className="px-4 py-3">
+                        <StatusBadge
+                          label={formatRiskLabel(item.risk_level)}
+                          tone={getRiskTone(item.risk_level)}
+                        />
                       </td>
                       {canEditStock && (
                         <td className="px-4 py-3 text-right">
@@ -444,18 +456,27 @@ export function InventoryPage() {
                 <div key={item._id} className="space-y-3 p-4">
                   <div className="flex items-start justify-between gap-2">
                     <div>
-                      <p className="font-semibold text-slate-900">
+                      <Link
+                        to={`/medicines/${item.facility_id}/${item.medicine_id}`}
+                        className="font-semibold text-slate-900 hover:text-teal-700"
+                      >
                         {item.medicine_name || item.medicine_id}
-                      </p>
+                      </Link>
                       <p className="text-xs text-slate-500">
                         {item.facility_name || item.facility_id} ·{' '}
                         <span className="font-mono">{item.batch_no}</span>
                       </p>
                     </div>
-                    <StatusBadge label={expBadge.label} tone={expBadge.tone} />
+                    <div className="flex flex-col items-end gap-1">
+                      <StatusBadge
+                        label={formatRiskLabel(item.risk_level)}
+                        tone={getRiskTone(item.risk_level)}
+                      />
+                      <StatusBadge label={expBadge.label} tone={expBadge.tone} />
+                    </div>
                   </div>
 
-                  <div className="grid grid-cols-3 gap-2 rounded-lg bg-slate-50 p-2.5 text-center text-xs">
+                  <div className="grid grid-cols-4 gap-2 rounded-lg bg-slate-50 p-2.5 text-center text-xs">
                     <div>
                       <p className="text-slate-500">Qty</p>
                       <p className="font-semibold text-slate-900">{item.quantity}</p>
@@ -467,6 +488,12 @@ export function InventoryPage() {
                     <div>
                       <p className="text-slate-500">Available</p>
                       <p className="font-semibold text-teal-700">{item.available}</p>
+                    </div>
+                    <div>
+                      <p className="text-slate-500">Cover</p>
+                      <p className="font-semibold text-slate-800">
+                        {item.days_of_cover != null ? `${item.days_of_cover.toFixed(1)}d` : '—'}
+                      </p>
                     </div>
                   </div>
 

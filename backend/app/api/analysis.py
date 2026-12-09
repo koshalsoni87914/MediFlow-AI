@@ -11,17 +11,28 @@ from app.core.database import get_db
 from app.models import RiskLevel, UserDocument
 from app.schemas import (
     AnalysisRunResponse,
+    DashboardResponse,
     ForecastDetailResponse,
     PaginatedResponse,
     RiskItemResponse,
 )
 from app.services.analysis_service import (
+    get_dashboard_summary,
     get_forecast_detail,
     list_enriched_risks,
     run_baseline_analysis,
 )
 
 router = APIRouter(tags=["analysis"])
+
+
+@router.get("/dashboard", response_model=DashboardResponse)
+async def read_dashboard(
+    current_user: UserDocument = Depends(require_any_authenticated),
+    db: AsyncDatabase = Depends(get_db),
+) -> DashboardResponse:
+    """Return dashboard counts, last analysis run info, and ranked action list."""
+    return await get_dashboard_summary(db, current_user)
 
 
 @router.post("/analysis/run", response_model=AnalysisRunResponse)

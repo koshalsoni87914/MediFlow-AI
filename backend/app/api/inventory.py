@@ -96,10 +96,18 @@ async def list_inventory(
     )
 
     risks = await db[Collections.RISKS].find(
-        {}, {"facility_id": 1, "medicine_id": 1, "days_of_cover": 1}
+        {},
+        {
+            "facility_id": 1,
+            "medicine_id": 1,
+            "days_of_cover": 1,
+            "level": 1,
+            "stockout_date": 1,
+            "expiry_units": 1,
+        },
     ).to_list(length=None)
-    cover_map = {
-        (str(r["facility_id"]), str(r["medicine_id"])): r.get("days_of_cover")
+    risk_map = {
+        (str(r["facility_id"]), str(r["medicine_id"])): r
         for r in risks
     }
 
@@ -107,6 +115,9 @@ async def list_inventory(
     for doc in docs:
         batch = BatchDocument.model_validate(doc)
         med = med_info.get(batch.medicine_id, {})
+        risk_doc = risk_map.get((batch.facility_id, batch.medicine_id), {})
+        stockout_raw = risk_doc.get("stockout_date")
+        stockout_val = stockout_raw.date() if isinstance(stockout_raw, datetime) else stockout_raw
         items.append(
             InventoryItemResponse(
                 _id=batch.id or "",
@@ -121,7 +132,10 @@ async def list_inventory(
                 medicine_name=med.get("name"),
                 medicine_unit=med.get("unit"),
                 cold_chain=bool(med.get("cold_chain", False)),
-                days_of_cover=cover_map.get((batch.facility_id, batch.medicine_id)),
+                days_of_cover=risk_doc.get("days_of_cover"),
+                risk_level=risk_doc.get("level"),
+                stockout_date=stockout_val,
+                expiry_risk_units=risk_doc.get("expiry_units"),
             )
         )
 

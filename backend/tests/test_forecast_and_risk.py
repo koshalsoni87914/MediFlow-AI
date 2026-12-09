@@ -117,7 +117,14 @@ class LocalCursor:
 
     def sort(self, spec: list[tuple[str, int]]) -> "LocalCursor":
         for field, direction in reversed(spec):
-            self._docs.sort(key=lambda d: d.get(field), reverse=(direction < 0))
+            self._docs.sort(
+                key=lambda d: (d.get(field) is not None, d.get(field)),
+                reverse=(direction < 0),
+            )
+        return self
+
+    def skip(self, count: int) -> "LocalCursor":
+        self._docs = self._docs[count:]
         return self
 
     def limit(self, n: int) -> "LocalCursor":
@@ -131,7 +138,12 @@ class LocalCursor:
 
 class LocalCollection:
     def __init__(self, docs: list[dict[str, Any]] | None = None) -> None:
-        self.docs = [deepcopy(d) for d in (docs or [])]
+        self.docs = []
+        for d in docs or []:
+            copy_d = deepcopy(d)
+            if "_id" not in copy_d or copy_d["_id"] is None:
+                copy_d["_id"] = str(ObjectId())
+            self.docs.append(copy_d)
 
     @staticmethod
     def _matches(doc: dict[str, Any], query: dict[str, Any]) -> bool:
@@ -156,6 +168,9 @@ class LocalCollection:
             keys = {k for k, v in projection.items() if v} | {"_id"}
             matched = [{k: v for k, v in d.items() if k in keys} for d in matched]
         return LocalCursor(matched)
+
+    async def count_documents(self, query: dict[str, Any]) -> int:
+        return sum(1 for d in self.docs if self._matches(d, query))
 
     async def find_one(self, query: dict[str, Any]) -> dict[str, Any] | None:
         for d in self.docs:
@@ -206,6 +221,7 @@ def _make_db_from_dataset(dataset) -> LocalDB:
             Collections.INCOMING_ORDERS: LocalCollection([o.to_mongo() for o in dataset.incoming_orders]),
             Collections.FORECASTS: LocalCollection([]),
             Collections.RISKS: LocalCollection([]),
+            Collections.TRANSFERS: LocalCollection([]),
             Collections.SETTINGS: LocalCollection([dataset.settings.to_mongo()]),
         }
     )
@@ -280,14 +296,44 @@ def test_acceptance_scenario_end_to_end_via_api(monkeypatch) -> None:
             assert len(fc_data["forecast"]["daily_values"]) == 60
             assert all(v == pytest.approx(1.25) for v in fc_data["forecast"]["daily_values"])
             assert len(fc_data["history"]) == 60
+            assert fc_data["usable_stock"] == 5
+            assert len(fc_data["batches"]) == 1
 
-            # Pharmacist scoping on risks and forecasts
+            # GET /dashboard returns counts, last_run_at, and ranked actions
+            dash_resp = client.get("/dashboard", headers=officer_hdr)
+            assert dash_resp.status_code == 200
+            dash = dash_resp.json()
+            assert dash["critical_shortages"] == 1
+            assert dash["units_at_expiry_risk"] == 30
+            assert dash["pending_approvals"] == 0
+            assert dash["last_run_id"] == run_data["run_id"]
+            assert dash["last_run_at"] is not None
+            assert len(dash["ranked_actions"]) == 3
+            assert dash["ranked_actions"][0]["facility_id"] == fac_a.id
+            assert dash["ranked_actions"][0]["level"] == "Critical"
+
+            # GET /inventory includes days_of_cover and risk_level
+            inv_resp = client.get("/inventory", headers=officer_hdr)
+            assert inv_resp.status_code == 200
+            inv_by_batch = {item["batch_no"]: item for item in inv_resp.json()["items"]}
+            assert inv_by_batch["ACC-A-01"]["risk_level"] == "Critical"
+            assert inv_by_batch["ACC-A-01"]["days_of_cover"] == 4.0
+            assert inv_by_batch["ACC-B-01"]["risk_level"] == "OK"
+            assert inv_by_batch["ACC-B-01"]["expiry_risk_units"] == 30
+
+            # Pharmacist scoping on risks, forecasts, and dashboard
             pharm_risks = client.get("/risks", headers=pharm_hdr)
             assert pharm_risks.status_code == 200
             assert pharm_risks.json()["total"] == 1
             assert pharm_risks.json()["items"][0]["facility_id"] == fac_a.id
             assert client.get(f"/forecasts/{fac_a.id}/{med_x.id}", headers=pharm_hdr).status_code == 200
             assert client.get(f"/forecasts/{fac_b.id}/{med_x.id}", headers=pharm_hdr).status_code == 403
+
+            pharm_dash = client.get("/dashboard", headers=pharm_hdr)
+            assert pharm_dash.status_code == 200
+            assert pharm_dash.json()["critical_shortages"] == 1
+            assert pharm_dash.json()["units_at_expiry_risk"] == 0
+            assert len(pharm_dash.json()["ranked_actions"]) == 1
     finally:
         app.dependency_overrides.clear()
 

@@ -110,3 +110,23 @@ export async function updateAdminSettings(payload) {
   const { data } = await apiClient.put('/admin/settings', payload)
   return data
 }
+
+export async function fetchDashboard() {
+  const { data } = await apiClient.get('/dashboard')
+  return data
+}
+
+export async function runAnalysis() {
+  const { data } = await apiClient.post('/analysis/run', null, { timeout: 60000 })
+  return data
+}
+
+export async function fetchRisks(params = {}) {
+  const { data } = await apiClient.get('/risks', { params })
+  return data
+}
+
+export async function fetchForecastDetail(facilityId, medicineId) {
+  const { data } = await apiClient.get(`/forecasts/${facilityId}/${medicineId}`)
+  return data
+}

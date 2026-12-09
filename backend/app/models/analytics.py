@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -44,6 +44,7 @@ class RiskBase(BaseModel):
     expiry_units: int = Field(default=0, ge=0)
     run_id: str | None = None
     days_of_cover: float | None = Field(default=None, ge=0)
+    analyzed_at: datetime | None = None
     explanation: str | None = None
 
     model_config = ConfigDict(str_strip_whitespace=True, use_enum_values=True)

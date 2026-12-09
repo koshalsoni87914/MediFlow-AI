@@ -6,7 +6,7 @@ import { StatusBadge } from './ui/StatusBadge'
 const NAV_ITEMS = [
   {
     to: '/',
-    label: 'Overview',
+    label: 'Dashboard',
     roles: ['district_officer', 'pharmacist', 'admin'],
     end: true,
     icon: (
