@@ -1,3 +1,5 @@
+from datetime import date
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.models.analytics import ForecastBase, ProcurementBase, RiskBase, SettingsBase
@@ -57,3 +59,57 @@ class SettingsResponse(SettingsBase):
     id: str | None = Field(default=None, alias="_id")
 
     model_config = ConfigDict(populate_by_name=True)
+
+
+class AnalysisRunResponse(BaseModel):
+    """Summary returned by POST /analysis/run."""
+
+    run_id: str
+    reference_today: date
+    pairs_analyzed: int = Field(ge=0)
+    risk_counts: dict[str, int]
+    total_expiry_risk_units: int = Field(ge=0)
+    duration_ms: int = Field(ge=0)
+
+
+class RiskItemResponse(RiskResponse):
+    """Enriched risk record returned by GET /risks."""
+
+    facility_name: str | None = None
+    medicine_name: str | None = None
+    medicine_unit: str | None = None
+    lead_time_days: int | None = None
+    cold_chain: bool = False
+    usable_stock: int = Field(default=0, ge=0)
+
+
+class ForecastPoint(BaseModel):
+    """Single dated forecast point."""
+
+    date: date
+    demand: float = Field(ge=0)
+
+
+class ConsumptionHistoryPoint(BaseModel):
+    """Single historical consumption point."""
+
+    date: date
+    quantity: float = Field(ge=0)
+    stocked_out: bool = False
+
+
+class ForecastDetailResponse(BaseModel):
+    """Detailed forecast, consumption history, and risk status for a facility and medicine."""
+
+    facility_id: str
+    facility_name: str
+    medicine_id: str
+    medicine_name: str
+    medicine_unit: str
+    cold_chain: bool
+    lead_time_days: int
+    reference_today: date
+    forecast: ForecastResponse
+    forecast_points: list[ForecastPoint]
+    risk: RiskResponse | None = None
+    history: list[ConsumptionHistoryPoint]

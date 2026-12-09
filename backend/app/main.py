@@ -4,6 +4,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.admin import router as admin_router
+from app.api.analysis import router as analysis_router
 from app.api.auth import router as auth_router
 from app.api.inventory import router as inventory_router
 from app.api.reference import router as reference_router
@@ -36,6 +37,7 @@ app.include_router(auth_router)
 app.include_router(reference_router)
 app.include_router(inventory_router)
 app.include_router(admin_router)
+app.include_router(analysis_router)
 
 
 @app.get("/health", response_model=HealthResponse)

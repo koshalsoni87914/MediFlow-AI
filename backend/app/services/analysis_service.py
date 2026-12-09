@@ -1,0 +1,363 @@
+from __future__ import annotations
+
+import time
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+from uuid import uuid4
+
+from fastapi import HTTPException, status
+from pymongo import ReplaceOne
+from pymongo.asynchronous.database import AsyncDatabase
+
+from app.core.indexes import Collections
+from app.models import (
+    ForecastDocument,
+    IncomingOrderStatus,
+    RiskDocument,
+    RiskLevel,
+    SettingsDocument,
+)
+from app.schemas.analytics import (
+    AnalysisRunResponse,
+    ConsumptionHistoryPoint,
+    ForecastDetailResponse,
+    ForecastPoint,
+    ForecastResponse,
+    RiskItemResponse,
+    RiskResponse,
+)
+from app.services.common import find_doc_by_id
+from app.services.forecasting import DailyConsumptionPoint, baseline_moving_average_forecast
+from app.services.risk import IncomingStockLot, StockBatchLot, simulate_fefo_risk
+
+RISK_SEVERITY_ORDER: dict[str, int] = {
+    RiskLevel.CRITICAL.value: 0,
+    RiskLevel.HIGH.value: 1,
+    RiskLevel.WATCH.value: 2,
+    RiskLevel.OK.value: 3,
+}
+
+
+def _to_date(value: date | datetime) -> date:
+    if isinstance(value, datetime):
+        return value.date()
+    return value
+
+
+async def get_reference_today(db: AsyncDatabase) -> date:
+    """Return the app's 'today' as the day after the latest consumption record (or date.today())."""
+    latest = await db[Collections.CONSUMPTION].find({}, {"date": 1}).sort([("date", -1)]).limit(1).to_list(length=1)
+    if not latest:
+        return date.today()
+    return _to_date(latest[0]["date"]) + timedelta(days=1)
+
+
+async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
+    """Run baseline 28-day moving average forecasts and FEFO risk simulation across all pairs."""
+    started = time.perf_counter()
+
+    facilities = await db[Collections.FACILITIES].find({}).to_list(length=None)
+    medicines = await db[Collections.MEDICINES].find({}).to_list(length=None)
+    if not facilities or not medicines:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot run analysis without facilities and medicines",
+        )
+
+    settings_doc = await db[Collections.SETTINGS].find_one({})
+    cfg = SettingsDocument.model_validate(settings_doc) if settings_doc else SettingsDocument()
+
+    consumption_docs = await db[Collections.CONSUMPTION].find(
+        {}, {"facility_id": 1, "medicine_id": 1, "date": 1, "quantity": 1, "stocked_out": 1}
+    ).to_list(length=None)
+
+    max_cons_date: date | None = None
+    cons_by_pair: dict[tuple[str, str], list[DailyConsumptionPoint]] = {}
+    for doc in consumption_docs:
+        d = _to_date(doc["date"])
+        if max_cons_date is None or d > max_cons_date:
+            max_cons_date = d
+        key = (str(doc["facility_id"]), str(doc["medicine_id"]))
+        cons_by_pair.setdefault(key, []).append(
+            DailyConsumptionPoint(
+                day=d,
+                quantity=float(doc["quantity"]),
+                stocked_out=bool(doc.get("stocked_out", False)),
+            )
+        )
+
+    reference_today = (max_cons_date + timedelta(days=1)) if max_cons_date else date.today()
+
+    batch_docs = await db[Collections.BATCHES].find({}).to_list(length=None)
+    batches_by_pair: dict[tuple[str, str], list[StockBatchLot]] = {}
+    for doc in batch_docs:
+        usable = max(0, int(doc["quantity"]) - int(doc.get("reserved", 0)))
+        key = (str(doc["facility_id"]), str(doc["medicine_id"]))
+        batches_by_pair.setdefault(key, []).append(
+            StockBatchLot(
+                batch_no=str(doc["batch_no"]),
+                usable_quantity=float(usable),
+                expiry_date=_to_date(doc["expiry_date"]),
+            )
+        )
+
+    active_order_statuses = {
+        IncomingOrderStatus.PENDING.value,
+        IncomingOrderStatus.IN_TRANSIT.value,
+    }
+    order_docs = await db[Collections.INCOMING_ORDERS].find({}).to_list(length=None)
+    orders_by_pair: dict[tuple[str, str], list[IncomingStockLot]] = {}
+    for doc in order_docs:
+        if doc.get("status") not in active_order_statuses:
+            continue
+        key = (str(doc["facility_id"]), str(doc["medicine_id"]))
+        orders_by_pair.setdefault(key, []).append(
+            IncomingStockLot(
+                quantity=float(doc["quantity"]),
+                expected_date=_to_date(doc["expected_date"]),
+            )
+        )
+
+    run_id = f"run-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{uuid4().hex[:6]}"
+    forecast_inserts: list[dict[str, Any]] = []
+    risk_ops: list[ReplaceOne] = []
+    risk_counts = {
+        RiskLevel.CRITICAL.value: 0,
+        RiskLevel.HIGH.value: 0,
+        RiskLevel.WATCH.value: 0,
+        RiskLevel.OK.value: 0,
+    }
+    total_expiry_risk_units = 0
+
+    for fac in facilities:
+        fid = str(fac["_id"])
+        for med in medicines:
+            mid = str(med["_id"])
+            pair_key = (fid, mid)
+
+            history = cons_by_pair.get(pair_key, [])
+            lots = batches_by_pair.get(pair_key, [])
+            incoming = orders_by_pair.get(pair_key, [])
+
+            forecast_res = baseline_moving_average_forecast(history, reference_today)
+            risk_res = simulate_fefo_risk(
+                lots,
+                forecast_res.daily_values,
+                reference_today,
+                lead_time_days=int(med["lead_time_days"]),
+                incoming_lots=incoming,
+                critical_days=cfg.critical_days,
+                watch_buffer_days=cfg.watch_buffer_days,
+            )
+
+            f_doc = ForecastDocument(
+                facility_id=fid,
+                medicine_id=mid,
+                run_id=run_id,
+                daily_values=forecast_res.daily_values,
+                model=forecast_res.model,
+                error=forecast_res.wape,
+            )
+            forecast_inserts.append(f_doc.to_mongo())
+
+            r_doc = RiskDocument(
+                facility_id=fid,
+                medicine_id=mid,
+                level=risk_res.level,
+                stockout_date=risk_res.stockout_date,
+                expiry_units=risk_res.expiry_units,
+                run_id=run_id,
+                days_of_cover=risk_res.days_of_cover,
+            )
+            risk_ops.append(
+                ReplaceOne(
+                    {"facility_id": fid, "medicine_id": mid},
+                    r_doc.to_mongo(),
+                    upsert=True,
+                )
+            )
+
+            risk_counts[risk_res.level.value] += 1
+            total_expiry_risk_units += risk_res.expiry_units
+
+    if forecast_inserts:
+        await db[Collections.FORECASTS].insert_many(forecast_inserts, ordered=False)
+    if risk_ops:
+        await db[Collections.RISKS].bulk_write(risk_ops, ordered=False)
+
+    duration_ms = int((time.perf_counter() - started) * 1000)
+    return AnalysisRunResponse(
+        run_id=run_id,
+        reference_today=reference_today,
+        pairs_analyzed=len(forecast_inserts),
+        risk_counts=risk_counts,
+        total_expiry_risk_units=total_expiry_risk_units,
+        duration_ms=duration_ms,
+    )
+
+
+async def list_enriched_risks(
+    db: AsyncDatabase,
+    scope_filter: dict[str, Any],
+    *,
+    medicine_id: str | None = None,
+    level: RiskLevel | None = None,
+    expiry_risk_only: bool = False,
+    search: str | None = None,
+    page: int = 1,
+    page_size: int = 50,
+) -> tuple[list[RiskItemResponse], int, int]:
+    """Query risks enriched with facility, medicine, and usable stock, sorted by severity."""
+    query: dict[str, Any] = dict(scope_filter)
+    if medicine_id and medicine_id.strip():
+        query["medicine_id"] = medicine_id.strip()
+    if level is not None:
+        query["level"] = level.value
+    if expiry_risk_only:
+        query["expiry_units"] = {"$gt": 0}
+
+    facilities = await db[Collections.FACILITIES].find({}, {"_id": 1, "name": 1}).to_list(length=None)
+    medicines = await db[Collections.MEDICINES].find(
+        {}, {"_id": 1, "name": 1, "unit": 1, "lead_time_days": 1, "cold_chain": 1}
+    ).to_list(length=None)
+    fac_names = {str(f["_id"]): str(f["name"]) for f in facilities}
+    med_info = {str(m["_id"]): m for m in medicines}
+
+    if search and search.strip():
+        lowered = search.strip().lower()
+        fac_matches = [fid for fid, name in fac_names.items() if lowered in name.lower()]
+        med_matches = [
+            mid for mid, med in med_info.items() if lowered in str(med.get("name", "")).lower()
+        ]
+        or_clauses: list[dict[str, Any]] = []
+        if fac_matches:
+            or_clauses.append({"facility_id": {"$in": fac_matches}})
+        if med_matches:
+            or_clauses.append({"medicine_id": {"$in": med_matches}})
+        if not or_clauses:
+            return [], 0, 0
+        query["$or"] = or_clauses
+
+    risk_docs = await db[Collections.RISKS].find(query).to_list(length=None)
+
+    batch_docs = await db[Collections.BATCHES].find(
+        scope_filter, {"facility_id": 1, "medicine_id": 1, "quantity": 1, "reserved": 1}
+    ).to_list(length=None)
+    usable_by_pair: dict[tuple[str, str], int] = {}
+    for b in batch_docs:
+        key = (str(b["facility_id"]), str(b["medicine_id"]))
+        usable_by_pair[key] = usable_by_pair.get(key, 0) + max(
+            0, int(b["quantity"]) - int(b.get("reserved", 0))
+        )
+
+    def sort_key(doc: dict[str, Any]) -> tuple[int, date, int]:
+        lvl_rank = RISK_SEVERITY_ORDER.get(str(doc.get("level")), 99)
+        s_date = _to_date(doc["stockout_date"]) if doc.get("stockout_date") else date.max
+        exp_units = -int(doc.get("expiry_units", 0))
+        return (lvl_rank, s_date, exp_units)
+
+    risk_docs.sort(key=sort_key)
+
+    total = len(risk_docs)
+    pages = (total + page_size - 1) // page_size if total > 0 else 0
+    start = (page - 1) * page_size
+    sliced = risk_docs[start : start + page_size]
+
+    items: list[RiskItemResponse] = []
+    for doc in sliced:
+        risk_model = RiskDocument.model_validate(doc)
+        med = med_info.get(risk_model.medicine_id, {})
+        items.append(
+            RiskItemResponse(
+                _id=risk_model.id or "",
+                facility_id=risk_model.facility_id,
+                medicine_id=risk_model.medicine_id,
+                level=risk_model.level,
+                stockout_date=risk_model.stockout_date,
+                expiry_units=risk_model.expiry_units,
+                run_id=risk_model.run_id,
+                days_of_cover=risk_model.days_of_cover,
+                explanation=risk_model.explanation,
+                facility_name=fac_names.get(risk_model.facility_id),
+                medicine_name=med.get("name"),
+                medicine_unit=med.get("unit"),
+                lead_time_days=med.get("lead_time_days"),
+                cold_chain=bool(med.get("cold_chain", False)),
+                usable_stock=usable_by_pair.get((risk_model.facility_id, risk_model.medicine_id), 0),
+            )
+        )
+
+    return items, total, pages
+
+
+async def get_forecast_detail(
+    db: AsyncDatabase,
+    facility_id: str,
+    medicine_id: str,
+) -> ForecastDetailResponse:
+    """Return latest forecast, consumption history, and current risk for (facility, medicine)."""
+    fac_doc = await find_doc_by_id(db[Collections.FACILITIES], facility_id)
+    if fac_doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Facility not found")
+
+    med_doc = await find_doc_by_id(db[Collections.MEDICINES], medicine_id)
+    if med_doc is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Medicine not found")
+
+    fid = str(fac_doc["_id"])
+    mid = str(med_doc["_id"])
+
+    latest_forecasts = (
+        await db[Collections.FORECASTS]
+        .find({"facility_id": fid, "medicine_id": mid})
+        .sort([("run_id", -1)])
+        .limit(1)
+        .to_list(length=1)
+    )
+    if not latest_forecasts:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No forecast found for this facility and medicine. Run analysis first.",
+        )
+
+    forecast_doc = ForecastDocument.model_validate(latest_forecasts[0])
+    risk_raw = await db[Collections.RISKS].find_one({"facility_id": fid, "medicine_id": mid})
+    risk_resp = RiskResponse.model_validate(risk_raw) if risk_raw else None
+
+    history_docs = (
+        await db[Collections.CONSUMPTION]
+        .find({"facility_id": fid, "medicine_id": mid})
+        .sort([("date", -1)])
+        .limit(90)
+        .to_list(length=90)
+    )
+    history_docs.reverse()
+
+    reference_today = await get_reference_today(db)
+    forecast_points = [
+        ForecastPoint(date=reference_today + timedelta(days=idx), demand=val)
+        for idx, val in enumerate(forecast_doc.daily_values)
+    ]
+    history_points = [
+        ConsumptionHistoryPoint(
+            date=_to_date(doc["date"]),
+            quantity=float(doc["quantity"]),
+            stocked_out=bool(doc.get("stocked_out", False)),
+        )
+        for doc in history_docs
+    ]
+
+    return ForecastDetailResponse(
+        facility_id=fid,
+        facility_name=str(fac_doc["name"]),
+        medicine_id=mid,
+        medicine_name=str(med_doc["name"]),
+        medicine_unit=str(med_doc["unit"]),
+        cold_chain=bool(med_doc.get("cold_chain", False)),
+        lead_time_days=int(med_doc["lead_time_days"]),
+        reference_today=reference_today,
+        forecast=ForecastResponse.model_validate(forecast_doc.model_dump(by_alias=True)),
+        forecast_points=forecast_points,
+        risk=risk_resp,
+        history=history_points,
+    )
