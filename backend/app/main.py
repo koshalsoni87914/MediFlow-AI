@@ -1,9 +1,24 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
+from app.core.database import mongo_manager
+from app.schemas.health import DatabaseHealth, HealthResponse
 
-app = FastAPI(title="MediFlow AI API", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    """Manage startup and shutdown resources."""
+    await mongo_manager.connect()
+    try:
+        yield
+    finally:
+        await mongo_manager.close()
+
+
+app = FastAPI(title="MediFlow AI API", version="0.1.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -14,11 +29,14 @@ app.add_middleware(
 )
 
 
-@app.get("/health")
-async def health_check() -> dict[str, str]:
-    """Return service health status."""
-    return {
-        "status": "ok",
-        "service": "MediFlow AI",
-        "db_name": settings.DB_NAME,
-    }
+@app.get("/health", response_model=HealthResponse)
+async def health_check() -> HealthResponse:
+    """Return service and database health status."""
+    db_health = DatabaseHealth(**(await mongo_manager.check_health()))
+    overall_status = "degraded" if db_health.status == "disconnected" else "ok"
+    return HealthResponse(
+        status=overall_status,
+        service="MediFlow AI",
+        db_name=settings.DB_NAME,
+        database=db_health,
+    )
