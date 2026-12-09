@@ -74,6 +74,7 @@ class AnalysisRunResponse(BaseModel):
     model_counts: dict[str, int] = Field(default_factory=dict)
     total_expiry_risk_units: int = Field(ge=0)
     transfers_proposed: int = Field(default=0, ge=0)
+    procurement_recommended: int = Field(default=0, ge=0)
     duration_ms: int = Field(ge=0)
 
 
@@ -155,3 +156,16 @@ class DashboardResponse(BaseModel):
     last_run_at: datetime | None = None
     reference_today: date | None = None
     ranked_actions: list[DashboardActionItem] = Field(default_factory=list)
+
+
+class ProcurementItemResponse(ProcurementResponse):
+    """Enriched purchase recommendation returned by GET /procurement."""
+
+    facility_name: str | None = None
+    medicine_name: str | None = None
+    medicine_unit: str | None = None
+    pack_size: int | None = None
+    lead_time_days: int | None = None
+    cold_chain: bool = False
+    is_overdue: bool = False
+    order_by_label: str = ""

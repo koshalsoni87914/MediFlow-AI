@@ -293,6 +293,7 @@ def _setup_acceptance_db():
             Collections.FORECASTS: TxCollection([]),
             Collections.RISKS: TxCollection([]),
             Collections.TRANSFERS: TxCollection([]),
+            Collections.PROCUREMENT: TxCollection([]),
             Collections.SETTINGS: TxCollection([ds.settings.to_mongo()]),
         }
     )

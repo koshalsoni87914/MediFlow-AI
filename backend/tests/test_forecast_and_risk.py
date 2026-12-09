@@ -225,6 +225,7 @@ def _make_db_from_dataset(dataset) -> LocalDB:
             Collections.FORECASTS: LocalCollection([]),
             Collections.RISKS: LocalCollection([]),
             Collections.TRANSFERS: LocalCollection([]),
+            Collections.PROCUREMENT: LocalCollection([]),
             Collections.SETTINGS: LocalCollection([dataset.settings.to_mongo()]),
         }
     )

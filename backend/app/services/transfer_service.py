@@ -21,7 +21,11 @@ from app.models import (
 )
 from app.models.common import _convert_dates_for_mongo
 from app.schemas.transfers import TransferAction, TransferItemResponse
-from app.services.analysis_service import get_reference_today, recalculate_risk_for_pair
+from app.services.analysis_service import (
+    get_reference_today,
+    recalculate_procurement_for_pair,
+    recalculate_risk_for_pair,
+)
 
 ACTION_TRANSITIONS: dict[TransferAction, tuple[TransferStatus, TransferStatus]] = {
     TransferAction.APPROVE: (TransferStatus.PROPOSED, TransferStatus.APPROVED),
@@ -459,8 +463,10 @@ async def execute_transfer_action(
 
     assert updated_transfer_doc is not None
 
-    if action == TransferAction.RECEIVE:
+    if action in (TransferAction.APPROVE, TransferAction.CANCEL, TransferAction.RECEIVE):
         await recalculate_risk_for_pair(db, initial_transfer.to_id, initial_transfer.medicine_id)
         await recalculate_risk_for_pair(db, initial_transfer.from_id, initial_transfer.medicine_id)
+        await recalculate_procurement_for_pair(db, initial_transfer.to_id, initial_transfer.medicine_id)
+        await recalculate_procurement_for_pair(db, initial_transfer.from_id, initial_transfer.medicine_id)
 
     return await _enrich_transfer(db, current_user, updated_transfer_doc)

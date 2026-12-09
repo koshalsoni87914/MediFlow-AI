@@ -381,6 +381,7 @@ async def test_acceptance_seed_proposes_17_from_b_earlier_batch_and_preserves_ap
             Collections.FORECASTS: StubCollection([]),
             Collections.RISKS: StubCollection([]),
             Collections.TRANSFERS: StubCollection([stale_proposed, existing_approved]),
+            Collections.PROCUREMENT: StubCollection([]),
             Collections.SETTINGS: StubCollection([ds.settings.to_mongo()]),
         }
     )

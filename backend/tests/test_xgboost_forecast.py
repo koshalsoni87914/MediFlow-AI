@@ -71,6 +71,7 @@ async def test_demo_analysis_with_xgboost_finishes_under_60s() -> None:
     from tests.test_forecast_and_risk import LocalCollection
 
     db._cols[Collections.TRANSFERS] = LocalCollection([])
+    db._cols[Collections.PROCUREMENT] = LocalCollection([])
 
     t0 = time.perf_counter()
     summary = await run_baseline_analysis(db)

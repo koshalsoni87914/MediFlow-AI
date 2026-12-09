@@ -69,6 +69,9 @@ class ProcurementBase(BaseModel):
     quantity: int = Field(ge=0)
     order_by: date
     run_id: str
+    usable_stock: int = Field(default=0, ge=0)
+    incoming_orders_qty: int = Field(default=0, ge=0)
+    approved_inbound_qty: int = Field(default=0, ge=0)
     explanation: str | None = None
 
     model_config = ConfigDict(str_strip_whitespace=True)

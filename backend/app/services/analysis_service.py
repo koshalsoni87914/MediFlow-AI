@@ -15,6 +15,7 @@ from app.models import (
     BatchDocument,
     ForecastDocument,
     IncomingOrderStatus,
+    ProcurementDocument,
     RiskDocument,
     RiskLevel,
     SettingsDocument,
@@ -33,6 +34,7 @@ from app.schemas.analytics import (
     ForecastDetailResponse,
     ForecastPoint,
     ForecastResponse,
+    ProcurementItemResponse,
     RiskItemResponse,
     RiskResponse,
 )
@@ -42,6 +44,7 @@ from app.services.forecasting import (
     ForecastResult,
     forecast_series_batch,
 )
+from app.services.procurement import calculate_procurement_recommendation
 from app.services.redistribution import (
     FacilityMedicineState,
     FacilityMeta,
@@ -191,6 +194,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
 
     forecast_inserts: list[dict[str, Any]] = []
     risk_ops: list[ReplaceOne] = []
+    procurement_inserts: list[dict[str, Any]] = []
     states: list[FacilityMedicineState] = []
     risk_counts = {
         RiskLevel.CRITICAL.value: 0,
@@ -292,6 +296,31 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
             risk_counts[risk_res.level.value] += 1
             total_expiry_risk_units += risk_res.expiry_units
 
+            proc_res = calculate_procurement_recommendation(
+                lots,
+                forecast_res.daily_values,
+                reference_today,
+                lead_time_days=med_meta.lead_time_days,
+                pack_size=int(med["pack_size"]),
+                stockout_date=risk_res.stockout_date,
+                incoming_orders=incoming_orders,
+                approved_inbound_transfers=inbound_confirmed,
+                review_days=cfg.review_days,
+                safety_days=cfg.safety_days,
+            )
+            if proc_res.quantity > 0:
+                p_doc = ProcurementDocument(
+                    facility_id=fid,
+                    medicine_id=mid,
+                    quantity=proc_res.quantity,
+                    order_by=proc_res.order_by,
+                    run_id=run_id,
+                    usable_stock=proc_res.usable_stock,
+                    incoming_orders_qty=proc_res.incoming_orders_qty,
+                    approved_inbound_qty=proc_res.approved_inbound_qty,
+                )
+                procurement_inserts.append(p_doc.to_mongo())
+
     proposals = generate_redistribution_proposals(
         states,
         reference_today,
@@ -344,6 +373,10 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
     if transfer_inserts:
         await db[Collections.TRANSFERS].insert_many(transfer_inserts, ordered=False)
 
+    await db[Collections.PROCUREMENT].delete_many({})
+    if procurement_inserts:
+        await db[Collections.PROCUREMENT].insert_many(procurement_inserts, ordered=False)
+
     duration_ms = int((time.perf_counter() - started) * 1000)
     return AnalysisRunResponse(
         run_id=run_id,
@@ -354,6 +387,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
         model_counts=model_counts,
         total_expiry_risk_units=total_expiry_risk_units,
         transfers_proposed=len(transfer_inserts),
+        procurement_recommended=len(procurement_inserts),
         duration_ms=duration_ms,
     )
 
@@ -741,3 +775,189 @@ async def recalculate_risk_for_pair(
         ordered=False,
     )
     return updated_risk
+
+
+async def recalculate_procurement_for_pair(
+    db: AsyncDatabase,
+    facility_id: str,
+    medicine_id: str,
+) -> ProcurementDocument | None:
+    """Recalculate procurement recommendation for one (facility, medicine) pair."""
+    med_doc = await find_doc_by_id(db[Collections.MEDICINES], medicine_id)
+    if med_doc is None:
+        return None
+
+    latest_forecasts = (
+        await db[Collections.FORECASTS]
+        .find({"facility_id": facility_id, "medicine_id": medicine_id})
+        .sort([("run_id", -1)])
+        .limit(1)
+        .to_list(length=1)
+    )
+    if not latest_forecasts:
+        return None
+
+    forecast_doc = ForecastDocument.model_validate(latest_forecasts[0])
+    settings_doc = await db[Collections.SETTINGS].find_one({})
+    cfg = SettingsDocument.model_validate(settings_doc) if settings_doc else SettingsDocument()
+    reference_today = await get_reference_today(db)
+
+    risk_doc = await db[Collections.RISKS].find_one(
+        {"facility_id": facility_id, "medicine_id": medicine_id}
+    )
+    stockout_date = (
+        _to_date(risk_doc["stockout_date"])
+        if risk_doc and risk_doc.get("stockout_date")
+        else None
+    )
+
+    batch_docs = await db[Collections.BATCHES].find(
+        {"facility_id": facility_id, "medicine_id": medicine_id}
+    ).to_list(length=None)
+    lots = [
+        StockBatchLot(
+            batch_no=str(b["batch_no"]),
+            usable_quantity=float(max(0, int(b["quantity"]) - int(b.get("reserved", 0)))),
+            expiry_date=_to_date(b["expiry_date"]),
+        )
+        for b in batch_docs
+    ]
+
+    active_order_statuses = {
+        IncomingOrderStatus.PENDING.value,
+        IncomingOrderStatus.IN_TRANSIT.value,
+    }
+    order_docs = await db[Collections.INCOMING_ORDERS].find(
+        {"facility_id": facility_id, "medicine_id": medicine_id}
+    ).to_list(length=None)
+    incoming_orders = [
+        IncomingStockLot(
+            quantity=float(o["quantity"]),
+            expected_date=_to_date(o["expected_date"]),
+        )
+        for o in order_docs
+        if o.get("status") in active_order_statuses
+    ]
+
+    active_transfer_statuses = {
+        TransferStatus.APPROVED.value,
+        TransferStatus.DISPATCHED.value,
+    }
+    inbound_docs = await db[Collections.TRANSFERS].find(
+        {"to_id": facility_id, "medicine_id": medicine_id}
+    ).to_list(length=None)
+    approved_inbound: list[IncomingStockLot] = []
+    for tr in inbound_docs:
+        if tr.get("status") not in active_transfer_statuses:
+            continue
+        arr_raw = tr.get("arrival_date")
+        arr_date = _to_date(arr_raw) if arr_raw else (reference_today + timedelta(days=1))
+        approved_inbound.append(
+            IncomingStockLot(quantity=float(tr["quantity"]), expected_date=arr_date)
+        )
+
+    proc_res = calculate_procurement_recommendation(
+        lots,
+        forecast_doc.daily_values,
+        reference_today,
+        lead_time_days=int(med_doc["lead_time_days"]),
+        pack_size=int(med_doc["pack_size"]),
+        stockout_date=stockout_date,
+        incoming_orders=incoming_orders,
+        approved_inbound_transfers=approved_inbound,
+        review_days=cfg.review_days,
+        safety_days=cfg.safety_days,
+    )
+
+    await db[Collections.PROCUREMENT].delete_many(
+        {"facility_id": facility_id, "medicine_id": medicine_id}
+    )
+    if proc_res.quantity <= 0:
+        return None
+
+    new_doc = ProcurementDocument(
+        facility_id=facility_id,
+        medicine_id=medicine_id,
+        quantity=proc_res.quantity,
+        order_by=proc_res.order_by,
+        run_id=forecast_doc.run_id,
+        usable_stock=proc_res.usable_stock,
+        incoming_orders_qty=proc_res.incoming_orders_qty,
+        approved_inbound_qty=proc_res.approved_inbound_qty,
+    )
+    await db[Collections.PROCUREMENT].insert_many([new_doc.to_mongo()], ordered=False)
+    return new_doc
+
+
+async def list_procurement_plan(
+    db: AsyncDatabase,
+    *,
+    facility_id: str | None = None,
+    medicine_id: str | None = None,
+    overdue_only: bool = False,
+    search: str | None = None,
+    page: int = 1,
+    page_size: int = 50,
+) -> tuple[list[ProcurementItemResponse], int, int]:
+    """Query procurement recommendations enriched with facility/medicine metadata."""
+    query: dict[str, Any] = {}
+    if facility_id and facility_id.strip():
+        query["facility_id"] = facility_id.strip()
+    if medicine_id and medicine_id.strip():
+        query["medicine_id"] = medicine_id.strip()
+
+    facilities = await db[Collections.FACILITIES].find({}, {"_id": 1, "name": 1}).to_list(length=None)
+    medicines = await db[Collections.MEDICINES].find(
+        {},
+        {"_id": 1, "name": 1, "unit": 1, "pack_size": 1, "lead_time_days": 1, "cold_chain": 1},
+    ).to_list(length=None)
+    fac_names = {str(f["_id"]): str(f["name"]) for f in facilities}
+    med_info = {str(m["_id"]): m for m in medicines}
+
+    docs = await db[Collections.PROCUREMENT].find(query).to_list(length=None)
+    reference_today = await get_reference_today(db)
+
+    enriched: list[ProcurementItemResponse] = []
+    for doc in docs:
+        p = ProcurementDocument.model_validate(doc)
+        med = med_info.get(p.medicine_id, {})
+        fac_name = fac_names.get(p.facility_id, p.facility_id)
+        med_name = str(med.get("name", p.medicine_id))
+        is_overdue = p.order_by <= reference_today
+
+        if overdue_only and not is_overdue:
+            continue
+        if search and search.strip():
+            term = search.strip().lower()
+            if term not in fac_name.lower() and term not in med_name.lower():
+                continue
+
+        enriched.append(
+            ProcurementItemResponse(
+                _id=p.id or "",
+                facility_id=p.facility_id,
+                medicine_id=p.medicine_id,
+                quantity=p.quantity,
+                order_by=p.order_by,
+                run_id=p.run_id,
+                usable_stock=p.usable_stock,
+                incoming_orders_qty=p.incoming_orders_qty,
+                approved_inbound_qty=p.approved_inbound_qty,
+                explanation=p.explanation,
+                facility_name=fac_name,
+                medicine_name=med_name,
+                medicine_unit=med.get("unit"),
+                pack_size=med.get("pack_size"),
+                lead_time_days=med.get("lead_time_days"),
+                cold_chain=bool(med.get("cold_chain", False)),
+                is_overdue=is_overdue,
+                order_by_label="Order now" if is_overdue else p.order_by.isoformat(),
+            )
+        )
+
+    enriched.sort(key=lambda item: (item.order_by, -item.quantity))
+
+    total = len(enriched)
+    pages = (total + page_size - 1) // page_size if total > 0 else 0
+    start = (page - 1) * page_size
+    return enriched[start : start + page_size], total, pages

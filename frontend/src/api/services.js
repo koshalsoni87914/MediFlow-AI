@@ -141,3 +141,16 @@ export async function performTransferAction(transferId, action, note = null) {
   const { data } = await apiClient.post(`/transfers/${transferId}/${action}`, payload)
   return data
 }
+
+export async function fetchProcurement(params = {}) {
+  const { data } = await apiClient.get('/procurement', { params })
+  return data
+}
+
+export async function exportProcurementCsv(params = {}) {
+  const response = await apiClient.get('/procurement/export', {
+    params,
+    responseType: 'blob',
+  })
+  return response.data
+}

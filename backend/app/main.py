@@ -7,6 +7,7 @@ from app.api.admin import router as admin_router
 from app.api.analysis import router as analysis_router
 from app.api.auth import router as auth_router
 from app.api.inventory import router as inventory_router
+from app.api.procurement import router as procurement_router
 from app.api.reference import router as reference_router
 from app.api.transfers import router as transfers_router
 from app.core.config import settings
@@ -40,6 +41,7 @@ app.include_router(inventory_router)
 app.include_router(admin_router)
 app.include_router(analysis_router)
 app.include_router(transfers_router)
+app.include_router(procurement_router)
 
 
 @app.get("/health", response_model=HealthResponse)
