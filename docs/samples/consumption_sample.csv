@@ -1,0 +1,6 @@
+facility,medicine,date,quantity,stocked_out
+Metro General Hospital,Amoxicillin 500mg,2026-12-08,24,false
+Metro General Hospital,Amoxicillin 500mg,2026-12-09,28,false
+Metro General Hospital,Insulin Regular 100IU/mL,2026-12-09,7,false
+Westgate Clinic,Amoxicillin 500mg,2026-12-09,0,true
+East Valley Health Center,Oral Rehydration Salts,2026-12-09,19,false

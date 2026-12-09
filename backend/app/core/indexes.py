@@ -43,7 +43,8 @@ COLLECTION_INDEXES: dict[str, list[IndexModel]] = {
     Collections.CONSUMPTION: [
         IndexModel(
             [("facility_id", ASCENDING), ("medicine_id", ASCENDING), ("date", ASCENDING)],
-            name="idx_consumption_fac_med_date",
+            unique=True,
+            name="uq_consumption_fac_med_date",
         ),
     ],
     Collections.INCOMING_ORDERS: [

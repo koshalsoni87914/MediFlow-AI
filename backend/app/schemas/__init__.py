@@ -17,11 +17,16 @@ from app.schemas.inventory import (
     BatchUpdate,
     ConsumptionCreate,
     ConsumptionResponse,
+    CsvRowError,
+    CsvUploadResponse,
     IncomingOrderCreate,
     IncomingOrderResponse,
     IncomingOrderUpdate,
+    InventoryItemResponse,
+    StockUpdateRequest,
 )
 from app.schemas.medicines import MedicineCreate, MedicineResponse, MedicineUpdate
+from app.schemas.pagination import PaginatedResponse
 from app.schemas.transfers import TransferActionRequest, TransferCreate, TransferResponse
 from app.schemas.users import UserCreate, UserResponse, UserUpdate
 
@@ -31,6 +36,8 @@ __all__ = [
     "BatchUpdate",
     "ConsumptionCreate",
     "ConsumptionResponse",
+    "CsvRowError",
+    "CsvUploadResponse",
     "DatabaseHealth",
     "FacilityCreate",
     "FacilityResponse",
@@ -41,16 +48,19 @@ __all__ = [
     "IncomingOrderCreate",
     "IncomingOrderResponse",
     "IncomingOrderUpdate",
+    "InventoryItemResponse",
     "LoginRequest",
     "MedicineCreate",
     "MedicineResponse",
     "MedicineUpdate",
+    "PaginatedResponse",
     "ProcurementCreate",
     "ProcurementResponse",
     "RiskCreate",
     "RiskResponse",
     "SettingsResponse",
     "SettingsUpdate",
+    "StockUpdateRequest",
     "TokenPayload",
     "TokenResponse",
     "TransferActionRequest",

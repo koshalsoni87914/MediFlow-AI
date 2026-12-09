@@ -17,6 +17,7 @@ class UserUpdate(BaseModel):
     email: str | None = None
     role: UserRole | None = None
     facility_id: str | None = None
+    password: str | None = Field(default=None, min_length=8)
 
     model_config = ConfigDict(str_strip_whitespace=True, use_enum_values=True)
 
