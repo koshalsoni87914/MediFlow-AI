@@ -24,6 +24,10 @@ def test_required_unique_indexes_and_supabase_url_parsing() -> None:
     assert local_pg["kind"] == "postgres"
     assert local_pg["use_ssl"] is False
 
+    rel_sqlite = _parse_database_url("sqlite:///./mediflow.db")
+    assert rel_sqlite["kind"] == "sqlite"
+    assert rel_sqlite["path"] == "./mediflow.db"
+
 
 @pytest.mark.anyio
 async def test_ensure_schema_creates_tables_and_enforces_unique_constraints(tmp_path: Path) -> None:

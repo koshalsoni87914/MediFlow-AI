@@ -64,9 +64,12 @@ def _parse_database_url(raw_url: str) -> dict[str, Any]:
     if scheme == "sqlite":
         if cleaned in {"sqlite:///:memory:", "sqlite://:memory:"}:
             return {"kind": "sqlite", "path": ":memory:", "db_name": "sqlite_memory"}
-        path = parsed.path or ""
-        if path.startswith("/") and len(path) >= 3 and path[2] == ":":
-            path = path[1:]
+        if cleaned.startswith("sqlite:///"):
+            path = cleaned[len("sqlite:///") :]
+        else:
+            path = parsed.path or ""
+            if path.startswith("/") and len(path) >= 3 and path[2] == ":":
+                path = path[1:]
         return {"kind": "sqlite", "path": path or ":memory:", "db_name": path or "sqlite"}
 
     if scheme not in {"postgres", "postgresql", "postgresql+pg8000", "postgresql+psycopg"}:

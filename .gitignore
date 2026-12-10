@@ -19,6 +19,12 @@ dist/
 dist-ssr/
 *.local
 
+# Database files
+*.db
+*.db-wal
+*.db-shm
+*.sqlite*
+
 # IDE & OS
 .vscode/
 .idea/
