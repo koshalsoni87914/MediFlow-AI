@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     GEMINI_TIMEOUT_SECONDS: float = 10.0
     FRONTEND_ORIGIN: str = "http://localhost:5173"
     FRONTEND_ORIGIN_REGEX: str | None = None
+    SERVE_FRONTEND: bool = False
+    FRONTEND_DIST_DIR: str = "../frontend/dist"
+    AUTO_SEED_SCENARIO: str = ""
 
     model_config = SettingsConfigDict(
         env_file=".env",

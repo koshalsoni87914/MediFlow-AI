@@ -541,6 +541,166 @@ async def _insert_in_chunks(
         await session.execute_many(sql, rows[start : start + chunk_size])
 
 
+async def seed_into_session(session: Any, dataset: SeedDataset) -> dict[str, int]:
+    """Reset all tables on an existing DatabaseSession and insert `dataset`."""
+    async with session.transaction():
+        all_tables = [
+            Tables.PROCUREMENT,
+            Tables.TRANSFERS,
+            Tables.RISKS,
+            Tables.FORECASTS,
+            Tables.INCOMING_ORDERS,
+            Tables.CONSUMPTION,
+            Tables.BATCHES,
+            Tables.MEDICINES,
+            Tables.FACILITIES,
+            Tables.USERS,
+            Tables.SETTINGS,
+        ]
+        for tbl in all_tables:
+            await session.execute(f"DELETE FROM {tbl}")
+
+        cfg = dataset.settings
+        await session.execute(
+            f"""
+            INSERT INTO {Tables.SETTINGS} (
+                id, safety_days, max_distance_km, min_shelf_life_days,
+                review_days, donor_surplus_horizon_days, critical_days, watch_buffer_days
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            """,
+            (
+                cfg.id or generate_id(),
+                cfg.safety_days,
+                cfg.max_distance_km,
+                cfg.min_shelf_life_days,
+                cfg.review_days,
+                cfg.donor_surplus_horizon_days,
+                cfg.critical_days,
+                cfg.watch_buffer_days,
+            ),
+        )
+
+        await _insert_in_chunks(
+            session,
+            f"""
+            INSERT INTO {Tables.USERS} (id, name, email, password_hash, role, facility_id)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (u.id or generate_id(), u.name, u.email, u.password_hash, u.role, u.facility_id)
+                for u in dataset.users
+            ],
+        )
+        await _insert_in_chunks(
+            session,
+            f"""
+            INSERT INTO {Tables.FACILITIES} (id, name, type, latitude, longitude, has_cold_storage)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    f.id or generate_id(),
+                    f.name,
+                    f.type,
+                    f.latitude,
+                    f.longitude,
+                    f.has_cold_storage,
+                )
+                for f in dataset.facilities
+            ],
+        )
+        await _insert_in_chunks(
+            session,
+            f"""
+            INSERT INTO {Tables.MEDICINES}
+                (id, name, form, unit, pack_size, cold_chain, lead_time_days)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    m.id or generate_id(),
+                    m.name,
+                    m.form,
+                    m.unit,
+                    m.pack_size,
+                    m.cold_chain,
+                    m.lead_time_days,
+                )
+                for m in dataset.medicines
+            ],
+        )
+        await _insert_in_chunks(
+            session,
+            f"""
+            INSERT INTO {Tables.BATCHES}
+                (id, facility_id, medicine_id, batch_no, quantity, reserved, expiry_date)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    b.id or generate_id(),
+                    b.facility_id,
+                    b.medicine_id,
+                    b.batch_no,
+                    b.quantity,
+                    b.reserved,
+                    b.expiry_date,
+                )
+                for b in dataset.batches
+            ],
+        )
+        await _insert_in_chunks(
+            session,
+            f"""
+            INSERT INTO {Tables.CONSUMPTION}
+                (id, facility_id, medicine_id, date, quantity, stocked_out)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            """,
+            [
+                (
+                    c.id or generate_id(),
+                    c.facility_id,
+                    c.medicine_id,
+                    c.date,
+                    c.quantity,
+                    c.stocked_out,
+                )
+                for c in dataset.consumption
+            ],
+        )
+        if dataset.incoming_orders:
+            await _insert_in_chunks(
+                session,
+                f"""
+                INSERT INTO {Tables.INCOMING_ORDERS}
+                    (id, facility_id, medicine_id, quantity, expected_date, status)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                """,
+                [
+                    (
+                        o.id or generate_id(),
+                        o.facility_id,
+                        o.medicine_id,
+                        o.quantity,
+                        o.expected_date,
+                        o.status,
+                    )
+                    for o in dataset.incoming_orders
+                ],
+            )
+
+    return {
+        Tables.SETTINGS: 1,
+        Tables.USERS: len(dataset.users),
+        Tables.FACILITIES: len(dataset.facilities),
+        Tables.MEDICINES: len(dataset.medicines),
+        Tables.BATCHES: len(dataset.batches),
+        Tables.CONSUMPTION: len(dataset.consumption),
+        Tables.INCOMING_ORDERS: len(dataset.incoming_orders),
+    }
+
+
 async def seed_database(dataset: SeedDataset) -> dict[str, int]:
     """Reset all PostgreSQL/Supabase tables cleanly and insert the generated seed dataset."""
     if not settings.DATABASE_URL.strip():
@@ -553,164 +713,9 @@ async def seed_database(dataset: SeedDataset) -> dict[str, int]:
 
         session = db_manager.create_session()
         try:
-            async with session.transaction():
-                all_tables = [
-                    Tables.PROCUREMENT,
-                    Tables.TRANSFERS,
-                    Tables.RISKS,
-                    Tables.FORECASTS,
-                    Tables.INCOMING_ORDERS,
-                    Tables.CONSUMPTION,
-                    Tables.BATCHES,
-                    Tables.MEDICINES,
-                    Tables.FACILITIES,
-                    Tables.USERS,
-                    Tables.SETTINGS,
-                ]
-                for tbl in all_tables:
-                    await session.execute(f"DELETE FROM {tbl}")
-
-                cfg = dataset.settings
-                await session.execute(
-                    f"""
-                    INSERT INTO {Tables.SETTINGS} (
-                        id, safety_days, max_distance_km, min_shelf_life_days,
-                        review_days, donor_surplus_horizon_days, critical_days, watch_buffer_days
-                    )
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    (
-                        cfg.id or generate_id(),
-                        cfg.safety_days,
-                        cfg.max_distance_km,
-                        cfg.min_shelf_life_days,
-                        cfg.review_days,
-                        cfg.donor_surplus_horizon_days,
-                        cfg.critical_days,
-                        cfg.watch_buffer_days,
-                    ),
-                )
-
-                await _insert_in_chunks(
-                    session,
-                    f"""
-                    INSERT INTO {Tables.USERS} (id, name, email, password_hash, role, facility_id)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    """,
-                    [
-                        (u.id or generate_id(), u.name, u.email, u.password_hash, u.role, u.facility_id)
-                        for u in dataset.users
-                    ],
-                )
-                await _insert_in_chunks(
-                    session,
-                    f"""
-                    INSERT INTO {Tables.FACILITIES} (id, name, type, latitude, longitude, has_cold_storage)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    """,
-                    [
-                        (
-                            f.id or generate_id(),
-                            f.name,
-                            f.type,
-                            f.latitude,
-                            f.longitude,
-                            f.has_cold_storage,
-                        )
-                        for f in dataset.facilities
-                    ],
-                )
-                await _insert_in_chunks(
-                    session,
-                    f"""
-                    INSERT INTO {Tables.MEDICINES}
-                        (id, name, form, unit, pack_size, cold_chain, lead_time_days)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    [
-                        (
-                            m.id or generate_id(),
-                            m.name,
-                            m.form,
-                            m.unit,
-                            m.pack_size,
-                            m.cold_chain,
-                            m.lead_time_days,
-                        )
-                        for m in dataset.medicines
-                    ],
-                )
-                await _insert_in_chunks(
-                    session,
-                    f"""
-                    INSERT INTO {Tables.BATCHES}
-                        (id, facility_id, medicine_id, batch_no, quantity, reserved, expiry_date)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
-                    """,
-                    [
-                        (
-                            b.id or generate_id(),
-                            b.facility_id,
-                            b.medicine_id,
-                            b.batch_no,
-                            b.quantity,
-                            b.reserved,
-                            b.expiry_date,
-                        )
-                        for b in dataset.batches
-                    ],
-                )
-                await _insert_in_chunks(
-                    session,
-                    f"""
-                    INSERT INTO {Tables.CONSUMPTION}
-                        (id, facility_id, medicine_id, date, quantity, stocked_out)
-                    VALUES (%s, %s, %s, %s, %s, %s)
-                    """,
-                    [
-                        (
-                            c.id or generate_id(),
-                            c.facility_id,
-                            c.medicine_id,
-                            c.date,
-                            c.quantity,
-                            c.stocked_out,
-                        )
-                        for c in dataset.consumption
-                    ],
-                )
-                if dataset.incoming_orders:
-                    await _insert_in_chunks(
-                        session,
-                        f"""
-                        INSERT INTO {Tables.INCOMING_ORDERS}
-                            (id, facility_id, medicine_id, quantity, expected_date, status)
-                        VALUES (%s, %s, %s, %s, %s, %s)
-                        """,
-                        [
-                            (
-                                o.id or generate_id(),
-                                o.facility_id,
-                                o.medicine_id,
-                                o.quantity,
-                                o.expected_date,
-                                o.status,
-                            )
-                            for o in dataset.incoming_orders
-                        ],
-                    )
+            return await seed_into_session(session, dataset)
         finally:
             await session.close()
-
-        return {
-            Tables.SETTINGS: 1,
-            Tables.USERS: len(dataset.users),
-            Tables.FACILITIES: len(dataset.facilities),
-            Tables.MEDICINES: len(dataset.medicines),
-            Tables.BATCHES: len(dataset.batches),
-            Tables.CONSUMPTION: len(dataset.consumption),
-            Tables.INCOMING_ORDERS: len(dataset.incoming_orders),
-        }
     finally:
         await db_manager.close()
 

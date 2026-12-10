@@ -151,3 +151,22 @@ npm run build
 ## Demo Script
 
 See [docs/DEMO.md](docs/DEMO.md) for a timed 3-minute walkthrough script.
+
+---
+
+## Single-URL Deployment on Google Cloud Run (`Dockerfile`)
+
+For hackathons or single-origin hosting, the root [Dockerfile](Dockerfile) bundles the Vite frontend (`/api` base URL) and FastAPI backend into one Cloud Run container:
+
+1. Ensure you have a **Supabase** PostgreSQL `DATABASE_URL` (or pass `sqlite:///./mediflow.db` for ephemeral demo evaluation).
+2. In Google Cloud Shell (or local terminal with `gcloud` authenticated):
+```bash
+gcloud run deploy mediflow-ai \
+  --source . \
+  --region asia-south1 \
+  --allow-unauthenticated \
+  --memory 1Gi \
+  --set-env-vars "DATABASE_URL=<YOUR_SUPABASE_URL>,DB_NAME=postgres,JWT_SECRET=<RANDOM_32_CHAR_SECRET>,GEMINI_MODEL=gemini-2.5-flash,AUTO_SEED_SCENARIO=demo"
+```
+3. Cloud Run returns your live `https://mediflow-ai-....run.app` URL. On first boot against an empty database, `AUTO_SEED_SCENARIO=demo` seeds all 8 facilities, 30 medicines, 18 months of daily consumption, and the 3 demo logins automatically.
+4. Confirm `https://<your-cloud-run-url>/api/health` returns `"status": "ok"` and `"database": {"status": "connected"}`.
