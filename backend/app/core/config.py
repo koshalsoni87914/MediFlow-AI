@@ -2,10 +2,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    """Application environment configuration."""
+    """Application settings loaded from environment variables."""
 
-    MONGODB_URI: str = ""
-    DB_NAME: str = "mediflow_ai"
+    DATABASE_URL: str = ""
+    DB_NAME: str = "postgres"
     JWT_SECRET: str = ""
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 480
@@ -15,20 +15,21 @@ class Settings(BaseSettings):
     FRONTEND_ORIGIN: str = "http://localhost:5173"
     FRONTEND_ORIGIN_REGEX: str | None = None
 
-    @property
-    def cors_origins(self) -> list[str]:
-        """Parse comma-separated FRONTEND_ORIGIN values and strip trailing slashes."""
-        return [
-            origin.strip().rstrip("/")
-            for origin in self.FRONTEND_ORIGIN.split(",")
-            if origin.strip()
-        ]
-
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @property
+    def cors_origins(self) -> list[str]:
+        """Parse comma-separated allowed CORS origins without trailing slashes."""
+        origins = [
+            origin.strip().rstrip("/")
+            for origin in self.FRONTEND_ORIGIN.split(",")
+            if origin.strip()
+        ]
+        return origins or ["http://localhost:5173"]
 
 
 settings = Settings()

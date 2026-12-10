@@ -31,7 +31,7 @@
   1. Open **Map** in the sidebar: show facility markers colored and labeled by highest risk (`Critical`, `High`, `Watch`, `OK`), click a marker for facility risk details, and show proposed transfer lines with quantity and distance (noting the automatic facility-list fallback if Maps is unconfigured).
   2. Open **Transfers**: show proposal cards explaining why donor stock is safe (`>= 7` days buffer over 30 days), shelf-life checks (`>= 14` days on arrival), cold-chain matching, and expiry-risk prioritization.
   3. Click **Approve** on a proposal as District Officer:
-     - Note that approval runs inside an atomic MongoDB transaction, revalidating donor stock and reserving those units so they cannot be allocated twice.
+     - Note that approval runs inside an atomic PostgreSQL transaction on Supabase, revalidating donor stock and reserving those units so they cannot be allocated twice.
   4. Sign out and sign in as **Facility Pharmacist** (`pharmacist@mediflow.ai`):
      - Show role scoping: the pharmacist only sees their own facility in **Inventory** and linked transfers in **Transfers**, and can update stock, upload CSVs in **Data & Settings**, and **Confirm Dispatch / Receipt**.
 

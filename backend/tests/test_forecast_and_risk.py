@@ -1,16 +1,12 @@
 import time
-from copy import deepcopy
 from datetime import date, timedelta
-from typing import Any
-from unittest.mock import MagicMock
+from pathlib import Path
 
 import pytest
-from bson import ObjectId
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.indexes import Collections
 from app.main import app
 from app.models import RiskLevel
 from app.services.analysis_service import run_baseline_analysis
@@ -26,6 +22,7 @@ from app.services.risk import (
     simulate_fefo_risk,
 )
 from scripts.seed import build_acceptance_dataset, build_demo_dataset
+from tests.db_test_helper import make_get_db_override, make_test_db_manager, seed_sqlite_sync
 
 
 # ---------------------------------------------------------------------------
@@ -106,144 +103,24 @@ def test_risk_classification_first_match_rules() -> None:
     assert classify_risk_level(None, today, lead_time_days=10) == RiskLevel.OK
 
 
-# ---------------------------------------------------------------------------
-# Lightweight in-memory DB stub for API & acceptance tests
-# ---------------------------------------------------------------------------
 
 
-class LocalCursor:
-    def __init__(self, docs: list[dict[str, Any]]) -> None:
-        self._docs = docs
 
-    def sort(self, spec: list[tuple[str, int]]) -> "LocalCursor":
-        for field, direction in reversed(spec):
-            self._docs.sort(
-                key=lambda d: (d.get(field) is not None, d.get(field)),
-                reverse=(direction < 0),
-            )
-        return self
-
-    def skip(self, count: int) -> "LocalCursor":
-        self._docs = self._docs[count:]
-        return self
-
-    def limit(self, n: int) -> "LocalCursor":
-        self._docs = self._docs[:n]
-        return self
-
-    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
-        docs = self._docs if length is None else self._docs[:length]
-        return [deepcopy(d) for d in docs]
-
-
-class LocalCollection:
-    def __init__(self, docs: list[dict[str, Any]] | None = None) -> None:
-        self.docs = []
-        for d in docs or []:
-            copy_d = deepcopy(d)
-            if "_id" not in copy_d or copy_d["_id"] is None:
-                copy_d["_id"] = str(ObjectId())
-            self.docs.append(copy_d)
-
-    @staticmethod
-    def _matches(doc: dict[str, Any], query: dict[str, Any]) -> bool:
-        for k, v in query.items():
-            if k == "$or":
-                if not any(LocalCollection._matches(doc, sub) for sub in v):
-                    return False
-                continue
-            val = doc.get(k)
-            if isinstance(v, dict):
-                if "$in" in v and val not in v["$in"]:
-                    return False
-                if "$gt" in v and (val is None or not (val > v["$gt"])):
-                    return False
-            elif val != v:
-                return False
-        return True
-
-    def find(self, query: dict[str, Any] | None = None, projection: dict[str, int] | None = None) -> LocalCursor:
-        matched = [deepcopy(d) for d in self.docs if self._matches(d, query or {})]
-        if projection:
-            keys = {k for k, v in projection.items() if v} | {"_id"}
-            matched = [{k: v for k, v in d.items() if k in keys} for d in matched]
-        return LocalCursor(matched)
-
-    async def count_documents(self, query: dict[str, Any]) -> int:
-        return sum(1 for d in self.docs if self._matches(d, query))
-
-    async def find_one(self, query: dict[str, Any]) -> dict[str, Any] | None:
-        for d in self.docs:
-            if self._matches(d, query):
-                return deepcopy(d)
-        return None
-
-    async def insert_many(self, new_docs: list[dict[str, Any]], ordered: bool = False) -> None:
-        for d in new_docs:
-            copy_d = deepcopy(d)
-            if "_id" not in copy_d or copy_d["_id"] is None:
-                copy_d["_id"] = str(ObjectId())
-            self.docs.append(copy_d)
-
-    async def delete_many(self, query: dict[str, Any]) -> None:
-        self.docs = [d for d in self.docs if not self._matches(d, query)]
-
-    async def bulk_write(self, ops: list[Any], ordered: bool = False) -> None:
-        for op in ops:
-            filt = op._filter
-            replacement = deepcopy(op._doc)
-            replaced = False
-            for idx, existing in enumerate(self.docs):
-                if self._matches(existing, filt):
-                    replacement["_id"] = existing["_id"]
-                    self.docs[idx] = replacement
-                    replaced = True
-                    break
-            if not replaced:
-                if "_id" not in replacement or replacement["_id"] is None:
-                    replacement["_id"] = str(ObjectId())
-                self.docs.append(replacement)
-
-
-class LocalDB:
-    def __init__(self, collections: dict[str, LocalCollection]) -> None:
-        self._cols = collections
-
-    def __getitem__(self, name: str) -> LocalCollection:
-        return self._cols[name]
-
-
-def _make_db_from_dataset(dataset) -> LocalDB:
-    return LocalDB(
-        {
-            Collections.USERS: LocalCollection([u.to_mongo() for u in dataset.users]),
-            Collections.FACILITIES: LocalCollection([f.to_mongo() for f in dataset.facilities]),
-            Collections.MEDICINES: LocalCollection([m.to_mongo() for m in dataset.medicines]),
-            Collections.BATCHES: LocalCollection([b.to_mongo() for b in dataset.batches]),
-            Collections.CONSUMPTION: LocalCollection([c.to_mongo() for c in dataset.consumption]),
-            Collections.INCOMING_ORDERS: LocalCollection([o.to_mongo() for o in dataset.incoming_orders]),
-            Collections.FORECASTS: LocalCollection([]),
-            Collections.RISKS: LocalCollection([]),
-            Collections.TRANSFERS: LocalCollection([]),
-            Collections.PROCUREMENT: LocalCollection([]),
-            Collections.SETTINGS: LocalCollection([dataset.settings.to_mongo()]),
-        }
-    )
-
-
-def test_acceptance_scenario_end_to_end_via_api(monkeypatch) -> None:
+def test_acceptance_scenario_end_to_end_via_api(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(settings, "JWT_SECRET", "test-secret-key-for-mediflow-ai-jwt-signing")
     monkeypatch.setattr(settings, "JWT_ALGORITHM", "HS256")
     monkeypatch.setattr(settings, "JWT_EXPIRE_MINUTES", 60)
 
     ref_today = date(2026, 12, 10)
     ds = build_acceptance_dataset(reference_today=ref_today)
-    db = _make_db_from_dataset(ds)
+    db_file = tmp_path / "forecast_acc.db"
+    seed_sqlite_sync(db_file, ds)
+    mgr = make_test_db_manager(db_file)
 
     fac_a, fac_b, fac_c = ds.facilities
     med_x = ds.medicines[0]
 
-    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_db] = make_get_db_override(mgr)
     try:
         with TestClient(app) as client:
             officer_tok = client.post(
@@ -343,13 +220,18 @@ def test_acceptance_scenario_end_to_end_via_api(monkeypatch) -> None:
 
 
 @pytest.mark.anyio
-async def test_demo_dataset_baseline_analysis_completes_fast() -> None:
+async def test_demo_dataset_baseline_analysis_completes_fast(tmp_path: Path) -> None:
     ds = build_demo_dataset(reference_today=date(2026, 12, 10))
-    db = _make_db_from_dataset(ds)
-
-    t0 = time.perf_counter()
-    summary = await run_baseline_analysis(db)
-    elapsed = time.perf_counter() - t0
+    db_file = tmp_path / "forecast_demo.db"
+    seed_sqlite_sync(db_file, ds)
+    mgr = make_test_db_manager(db_file)
+    db = mgr.create_session()
+    try:
+        t0 = time.perf_counter()
+        summary = await run_baseline_analysis(db)
+        elapsed = time.perf_counter() - t0
+    finally:
+        await db.close()
 
     assert summary.pairs_analyzed == 8 * 30
     assert summary.risk_counts["Critical"] > 0

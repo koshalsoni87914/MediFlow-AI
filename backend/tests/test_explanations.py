@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -9,7 +10,8 @@ from app.core.config import settings
 from app.core.database import get_db
 from app.main import app
 from app.services import explanations as exp_service
-from tests.test_transfers import _login, _setup_acceptance_db
+from tests.db_test_helper import make_get_db_override, setup_acceptance_test_db
+from tests.test_transfers import _login
 
 
 @pytest.fixture(autouse=True)
@@ -139,7 +141,9 @@ async def test_gemini_error_and_timeout_fall_back_to_template(monkeypatch) -> No
     assert "2026-12-14" in text_to
 
 
-def test_explanations_surfaced_on_risk_transfer_and_procurement_endpoints(monkeypatch) -> None:
+def test_explanations_surfaced_on_risk_transfer_and_procurement_endpoints(
+    monkeypatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(settings, "JWT_SECRET", "test-secret-key-for-mediflow-ai-jwt-signing")
     monkeypatch.setattr(settings, "JWT_ALGORITHM", "HS256")
     monkeypatch.setattr(settings, "JWT_EXPIRE_MINUTES", 60)
@@ -189,9 +193,9 @@ def test_explanations_surfaced_on_risk_transfer_and_procurement_endpoints(monkey
         lambda _k: SimpleNamespace(aio=SimpleNamespace(models=EchoFactModels())),
     )
 
-    db, _, _, fac_a, _, _, med_x = _setup_acceptance_db()
+    mgr, _, _, _, fac_a, _, _, med_x = setup_acceptance_test_db(tmp_path)
 
-    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_db] = make_get_db_override(mgr)
     try:
         with TestClient(app) as client:
             officer_hdr = _login(client, "officer@mediflow.ai")

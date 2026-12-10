@@ -2,7 +2,7 @@ from datetime import date, datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.models.common import MongoDocument, RiskLevel, validate_non_blank
+from app.models.common import DocumentModel, RiskLevel, validate_non_blank
 
 
 class ForecastBase(BaseModel):
@@ -32,8 +32,8 @@ class ForecastBase(BaseModel):
         return values
 
 
-class ForecastDocument(MongoDocument, ForecastBase):
-    """MongoDB document model for the `forecasts` collection."""
+class ForecastDocument(DocumentModel, ForecastBase):
+    """Database record model for the `forecasts` table."""
 
 
 class RiskBase(BaseModel):
@@ -57,8 +57,8 @@ class RiskBase(BaseModel):
         return validate_non_blank(value, info.field_name)
 
 
-class RiskDocument(MongoDocument, RiskBase):
-    """MongoDB document model for the `risks` collection."""
+class RiskDocument(DocumentModel, RiskBase):
+    """Database record model for the `risks` table."""
 
 
 class ProcurementBase(BaseModel):
@@ -82,8 +82,8 @@ class ProcurementBase(BaseModel):
         return validate_non_blank(value, info.field_name)
 
 
-class ProcurementDocument(MongoDocument, ProcurementBase):
-    """MongoDB document model for the `procurement` collection."""
+class ProcurementDocument(DocumentModel, ProcurementBase):
+    """Database record model for the `procurement` table."""
 
 
 class SettingsBase(BaseModel):
@@ -98,5 +98,5 @@ class SettingsBase(BaseModel):
     watch_buffer_days: int = Field(default=14, ge=0)
 
 
-class SettingsDocument(MongoDocument, SettingsBase):
-    """MongoDB document model for the `settings` collection."""
+class SettingsDocument(DocumentModel, SettingsBase):
+    """Database record model for the `settings` table."""

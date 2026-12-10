@@ -1,4 +1,5 @@
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -8,7 +9,8 @@ from app.core.database import get_db
 from app.main import app
 from app.services.procurement import calculate_procurement_recommendation
 from app.services.risk import IncomingStockLot, StockBatchLot
-from tests.test_transfers import _login, _setup_acceptance_db
+from tests.db_test_helper import make_get_db_override, setup_acceptance_test_db
+from tests.test_transfers import _login
 
 
 def test_procurement_formula_pack_rounding_and_ignores_expiring_stock() -> None:
@@ -61,14 +63,16 @@ def test_procurement_clamps_to_zero_when_covered_and_marks_overdue() -> None:
     assert overdue.order_by_label == "Order now"
 
 
-def test_procurement_api_csv_export_and_recalculation_on_approve_cancel(monkeypatch) -> None:
+def test_procurement_api_csv_export_and_recalculation_on_approve_cancel(
+    monkeypatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(settings, "JWT_SECRET", "test-secret-key-for-mediflow-ai-jwt-signing")
     monkeypatch.setattr(settings, "JWT_ALGORITHM", "HS256")
     monkeypatch.setattr(settings, "JWT_EXPIRE_MINUTES", 60)
 
-    db, _, ref_today, fac_a, _, _, _ = _setup_acceptance_db()
+    mgr, _, _, _, fac_a, _, _, _ = setup_acceptance_test_db(tmp_path)
 
-    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_db] = make_get_db_override(mgr)
     try:
         with TestClient(app) as client:
             officer_hdr = _login(client, "officer@mediflow.ai")

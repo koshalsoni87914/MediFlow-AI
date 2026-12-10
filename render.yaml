@@ -10,10 +10,10 @@ services:
     envVars:
       - key: PYTHON_VERSION
         value: "3.12.10"
-      - key: MONGODB_URI
+      - key: DATABASE_URL
         sync: false
       - key: DB_NAME
-        value: mediflow_ai
+        value: postgres
       - key: JWT_SECRET
         generateValue: true
       - key: JWT_ALGORITHM

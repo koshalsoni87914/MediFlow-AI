@@ -5,8 +5,8 @@ AI-powered medicine supply intelligence platform that predicts medicine shortage
 ## Architecture
 
 - **Frontend**: React + Vite + Tailwind CSS v4 + Recharts + Google Maps (`@vis.gl/react-google-maps`) — hosted on **Vercel** (`frontend/vercel.json`)
-- **Backend**: Python 3.12 + FastAPI + PyMongo (`AsyncMongoClient`) + Pandas / NumPy / XGBoost + Google GenAI SDK — hosted on **Render** (`render.yaml`)
-- **Database**: **MongoDB Atlas** (replica set required for ACID transfer transactions)
+- **Backend**: Python 3.12 + FastAPI + Pure-Python PostgreSQL (`pg8000` / `aiosqlite` for local tests) + Pandas / NumPy / XGBoost + Google GenAI SDK — hosted on **Render** (`render.yaml`)
+- **Database**: **Supabase** (PostgreSQL with ACID transfer transactions; schema in `backend/sql/supabase_schema.sql`)
 
 ## Project Structure
 
@@ -21,6 +21,8 @@ MediFlow AI/
 │   │   └── services/
 │   ├── scripts/
 │   │   └── seed.py
+│   ├── sql/
+│   │   └── supabase_schema.sql
 │   ├── tests/
 │   ├── .env.example
 │   └── requirements.txt
@@ -42,15 +44,15 @@ MediFlow AI/
 
 - Python 3.12+
 - Node.js 20+ and npm
-- MongoDB Atlas connection string (replica set)
+- Supabase PostgreSQL connection string (or local SQLite `sqlite:///./mediflow.db` for offline development)
 
 ### 1. Environment Variables
 
 Copy `.env.example` to `.env` in both `backend/` and `frontend/`, and fill in your local values:
 
 - **`backend/.env`**:
-  - `MONGODB_URI` — MongoDB Atlas SRV URI
-  - `DB_NAME` — `mediflow_ai`
+  - `DATABASE_URL` — Supabase PostgreSQL connection URI (Transaction/Session Pooler or Direct URI; `sqlite:///./mediflow.db` also works locally)
+  - `DB_NAME` — `postgres` (default Supabase database name)
   - `JWT_SECRET` — random 32+ character signing key
   - `GEMINI_API_KEY` — optional; template fallback runs automatically if blank
   - `GEMINI_MODEL` — `gemini-2.5-flash`
@@ -108,12 +110,13 @@ npm run build
 
 ---
 
-## Production Deployment (MongoDB Atlas + Render + Vercel)
+## Production Deployment (Supabase + Render + Vercel)
 
-### Step 1 — MongoDB Atlas
-1. Create a free M0 (or dedicated) cluster in MongoDB Atlas (replica set enabled by default for multi-document transfer transactions).
-2. Create a database user with read/write access to `mediflow_ai`.
-3. In **Network Access**, allow your Render egress IPs (or `0.0.0.0/0` if using dynamic Render free-tier IPs) and copy the `mongodb+srv://...` connection string.
+### Step 1 — Supabase (PostgreSQL Database)
+1. Create a free project in **Supabase** (https://supabase.com/dashboard).
+2. Open **Connect** (or **Project Settings → Database**) and copy the PostgreSQL **Session Pooler** (or **Direct** / **Transaction Pooler**) URI (`postgresql://postgres.<project-ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres`).
+3. Keep your database password out of Git; URL-encode any special characters in the password if needed.
+4. Tables, constraints, and indexes are created automatically on backend startup and during seeding (and the full DDL is available in `backend/sql/supabase_schema.sql` if you want to run or inspect it in the Supabase SQL Editor).
 
 ### Step 2 — Backend on Render (`render.yaml`)
 1. Connect this GitHub repository in Render (**New → Blueprint** using `render.yaml`, or **New → Web Service** with Root Directory `backend`).
@@ -123,8 +126,8 @@ npm run build
    - **Start Command**: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
    - **Health Check Path**: `/health`
 3. Set Render environment variables:
-   - `MONGODB_URI` = your Atlas SRV connection string
-   - `DB_NAME` = `mediflow_ai`
+   - `DATABASE_URL` = your Supabase PostgreSQL connection string
+   - `DB_NAME` = `postgres`
    - `JWT_SECRET` = strong random secret (or Render `generateValue`)
    - `JWT_ALGORITHM` = `HS256`
    - `JWT_EXPIRE_MINUTES` = `480`
@@ -133,7 +136,7 @@ npm run build
    - `FRONTEND_ORIGIN` = your Vercel URL (comma-separated if multiple, e.g. `https://your-app.vercel.app`)
    - `FRONTEND_ORIGIN_REGEX` = optional regex for Vercel preview URLs (e.g. `https://.*\.vercel\.app`)
 4. Once deployed, verify `GET https://<your-render-service>.onrender.com/health` returns `"status": "ok"` and `"database": {"status": "connected"}`.
-5. Seed the production database once via Render Shell (or locally pointing `MONGODB_URI` to Atlas):
+5. Seed the production database once via Render Shell (or locally pointing `DATABASE_URL` to Supabase):
    `python scripts/seed.py --scenario demo --confirm-reset`
 
 ### Step 3 — Frontend on Vercel (`frontend/vercel.json`)

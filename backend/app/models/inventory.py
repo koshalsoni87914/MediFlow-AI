@@ -2,7 +2,7 @@ from datetime import date
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models.common import IncomingOrderStatus, MongoDocument, validate_non_blank
+from app.models.common import DocumentModel, IncomingOrderStatus, validate_non_blank
 
 
 class BatchBase(BaseModel):
@@ -29,8 +29,8 @@ class BatchBase(BaseModel):
         return self
 
 
-class BatchDocument(MongoDocument, BatchBase):
-    """MongoDB document model for the `batches` collection."""
+class BatchDocument(DocumentModel, BatchBase):
+    """Database record model for the `batches` table."""
 
 
 class ConsumptionBase(BaseModel):
@@ -50,8 +50,8 @@ class ConsumptionBase(BaseModel):
         return validate_non_blank(value, info.field_name)
 
 
-class ConsumptionDocument(MongoDocument, ConsumptionBase):
-    """MongoDB document model for the `consumption` collection."""
+class ConsumptionDocument(DocumentModel, ConsumptionBase):
+    """Database record model for the `consumption` table."""
 
 
 class IncomingOrderBase(BaseModel):
@@ -71,5 +71,5 @@ class IncomingOrderBase(BaseModel):
         return validate_non_blank(value, info.field_name)
 
 
-class IncomingOrderDocument(MongoDocument, IncomingOrderBase):
-    """MongoDB document model for the `incoming_orders` collection."""
+class IncomingOrderDocument(DocumentModel, IncomingOrderBase):
+    """Database record model for the `incoming_orders` table."""

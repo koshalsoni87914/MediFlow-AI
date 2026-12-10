@@ -1,8 +1,7 @@
 from fastapi import APIRouter, Body, Depends, Query
-from pymongo.asynchronous.database import AsyncDatabase
 
 from app.api.deps import require_any_authenticated
-from app.core.database import get_db
+from app.core.database import DatabaseSession, get_db
 from app.models import TransferStatus, UserDocument
 from app.schemas import (
     PaginatedResponse,
@@ -24,7 +23,7 @@ async def get_transfers(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     current_user: UserDocument = Depends(require_any_authenticated),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> PaginatedResponse[TransferItemResponse]:
     """List transfers scoped by role with filtering, pagination, and permitted actions."""
     items, total, pages = await list_transfers(
@@ -46,7 +45,7 @@ async def perform_transfer_action(
     action: TransferAction,
     payload: TransferActionRequest | None = Body(default=None),
     current_user: UserDocument = Depends(require_any_authenticated),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> TransferItemResponse:
     """Execute approve, reject, cancel, dispatch, or receive on a transfer atomically."""
     note = payload.note if payload else None

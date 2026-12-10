@@ -1,6 +1,6 @@
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.models.common import MongoDocument, validate_non_blank
+from app.models.common import DocumentModel, validate_non_blank
 
 
 class MedicineBase(BaseModel):
@@ -21,5 +21,5 @@ class MedicineBase(BaseModel):
         return validate_non_blank(value, info.field_name)
 
 
-class MedicineDocument(MongoDocument, MedicineBase):
-    """MongoDB document model for the `medicines` collection."""
+class MedicineDocument(DocumentModel, MedicineBase):
+    """Database record model for the `medicines` table."""

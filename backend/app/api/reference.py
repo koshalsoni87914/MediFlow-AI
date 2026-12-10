@@ -1,16 +1,13 @@
-import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query
-from pymongo import ASCENDING
-from pymongo.asynchronous.database import AsyncDatabase
 
 from app.api.deps import require_any_authenticated
-from app.core.database import get_db
-from app.core.indexes import Collections
+from app.core.database import DatabaseSession, get_db
+from app.core.indexes import Tables
 from app.models import UserDocument
 from app.schemas import FacilityResponse, MedicineResponse, PaginatedResponse
-from app.services.common import paginate_query
+from app.services.common import paginate_sql
 
 router = APIRouter(tags=["reference"])
 
@@ -23,25 +20,31 @@ async def list_facilities(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     _: UserDocument = Depends(require_any_authenticated),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> PaginatedResponse[FacilityResponse]:
     """List healthcare facilities with optional filtering and pagination."""
-    query: dict[str, Any] = {}
+    clauses: list[str] = []
+    params: list[Any] = []
     if search and search.strip():
-        query["name"] = {"$regex": re.escape(search.strip()), "$options": "i"}
+        clauses.append("LOWER(name) LIKE LOWER(%s)")
+        params.append(f"%{search.strip()}%")
     if type and type.strip():
-        query["type"] = type.strip()
+        clauses.append("type = %s")
+        params.append(type.strip())
     if has_cold_storage is not None:
-        query["has_cold_storage"] = has_cold_storage
+        clauses.append("has_cold_storage = %s")
+        params.append(has_cold_storage)
 
-    docs, total, pages = await paginate_query(
-        db[Collections.FACILITIES],
-        query,
-        sort=[("name", ASCENDING)],
+    rows, total, pages = await paginate_sql(
+        db,
+        Tables.FACILITIES,
+        where_clauses=clauses,
+        params=params,
+        order_by="name ASC",
         page=page,
         page_size=page_size,
     )
-    items = [FacilityResponse.model_validate(doc) for doc in docs]
+    items = [FacilityResponse.model_validate(row) for row in rows]
     return PaginatedResponse(items=items, total=total, page=page, page_size=page_size, pages=pages)
 
 
@@ -53,27 +56,30 @@ async def list_medicines(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     _: UserDocument = Depends(require_any_authenticated),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> PaginatedResponse[MedicineResponse]:
     """List essential medicines with optional filtering and pagination."""
-    query: dict[str, Any] = {}
+    clauses: list[str] = []
+    params: list[Any] = []
     if search and search.strip():
-        pattern = re.escape(search.strip())
-        query["$or"] = [
-            {"name": {"$regex": pattern, "$options": "i"}},
-            {"form": {"$regex": pattern, "$options": "i"}},
-        ]
+        pat = f"%{search.strip()}%"
+        clauses.append("(LOWER(name) LIKE LOWER(%s) OR LOWER(form) LIKE LOWER(%s))")
+        params.extend([pat, pat])
     if cold_chain is not None:
-        query["cold_chain"] = cold_chain
+        clauses.append("cold_chain = %s")
+        params.append(cold_chain)
     if form and form.strip():
-        query["form"] = form.strip()
+        clauses.append("form = %s")
+        params.append(form.strip())
 
-    docs, total, pages = await paginate_query(
-        db[Collections.MEDICINES],
-        query,
-        sort=[("name", ASCENDING)],
+    rows, total, pages = await paginate_sql(
+        db,
+        Tables.MEDICINES,
+        where_clauses=clauses,
+        params=params,
+        order_by="name ASC",
         page=page,
         page_size=page_size,
     )
-    items = [MedicineResponse.model_validate(doc) for doc in docs]
+    items = [MedicineResponse.model_validate(row) for row in rows]
     return PaginatedResponse(items=items, total=total, page=page, page_size=page_size, pages=pages)

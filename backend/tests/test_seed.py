@@ -1,11 +1,12 @@
 from datetime import date, timedelta
-from unittest.mock import AsyncMock, MagicMock
+from pathlib import Path
 
 import pytest
 
-from app.core.indexes import Collections
+from app.core.indexes import Tables
 from app.models import UserRole
 from scripts import seed as seed_script
+from tests.db_test_helper import query_sqlite_all
 
 
 def test_cli_refuses_without_confirm_reset(monkeypatch, capsys) -> None:
@@ -107,48 +108,20 @@ def test_acceptance_dataset_matches_prd_table() -> None:
 
 
 @pytest.mark.anyio
-async def test_seed_database_resets_all_collections(monkeypatch) -> None:
-    collections_mock: dict[str, MagicMock] = {}
-
-    def get_collection(name: str) -> MagicMock:
-        if name not in collections_mock:
-            col = MagicMock()
-            col.delete_many = AsyncMock()
-            col.insert_one = AsyncMock()
-            col.insert_many = AsyncMock()
-            col.create_indexes = AsyncMock(return_value=[])
-            collections_mock[name] = col
-        return collections_mock[name]
-
-    db_mock = MagicMock()
-    db_mock.__getitem__.side_effect = get_collection
-
-    monkeypatch.setattr(seed_script.settings, "MONGODB_URI", "mongodb://localhost:27017")
-    monkeypatch.setattr(seed_script.mongo_manager, "connect", AsyncMock())
-    monkeypatch.setattr(seed_script.mongo_manager, "close", AsyncMock())
-    monkeypatch.setattr(seed_script.mongo_manager, "last_error", None)
-    monkeypatch.setattr(seed_script.mongo_manager, "get_database", lambda: db_mock)
+async def test_seed_database_resets_all_collections(monkeypatch, tmp_path: Path) -> None:
+    db_file = tmp_path / "seed_test.db"
+    monkeypatch.setattr(seed_script.settings, "DATABASE_URL", f"sqlite:///{db_file}")
 
     ds = seed_script.build_acceptance_dataset(reference_today=date(2026, 12, 10))
     counts = await seed_script.seed_database(ds)
 
-    expected_cleared = {
-        Collections.USERS,
-        Collections.FACILITIES,
-        Collections.MEDICINES,
-        Collections.BATCHES,
-        Collections.CONSUMPTION,
-        Collections.INCOMING_ORDERS,
-        Collections.FORECASTS,
-        Collections.RISKS,
-        Collections.TRANSFERS,
-        Collections.PROCUREMENT,
-        Collections.SETTINGS,
-    }
-    for col_name in expected_cleared:
-        collections_mock[col_name].delete_many.assert_awaited_once_with({})
+    assert counts[Tables.FACILITIES] == 3
+    assert counts[Tables.MEDICINES] == 1
+    assert counts[Tables.BATCHES] == 4
+    assert counts[Tables.USERS] == 3
 
-    assert counts[Collections.FACILITIES] == 3
-    assert counts[Collections.MEDICINES] == 1
-    assert counts[Collections.BATCHES] == 4
-    assert counts[Collections.USERS] == 3
+    # Re-seeding resets tables cleanly without duplicating rows
+    counts_again = await seed_script.seed_database(ds)
+    assert counts_again[Tables.FACILITIES] == 3
+    assert len(query_sqlite_all(db_file, f"SELECT * FROM {Tables.FACILITIES}")) == 3
+    assert len(query_sqlite_all(db_file, f"SELECT * FROM {Tables.BATCHES}")) == 4

@@ -1,19 +1,17 @@
 import csv
 import io
-from datetime import date, datetime, timezone
+from datetime import date
 from typing import Any
 
 from fastapi import HTTPException, status
 from pydantic import ValidationError
-from pymongo import ReturnDocument
-from pymongo.asynchronous.database import AsyncDatabase
 
 from app.api.deps import assert_facility_access
-from app.core.indexes import Collections
+from app.core.database import DatabaseSession
+from app.core.indexes import Tables, generate_id
 from app.models import BatchDocument, ConsumptionDocument, UserDocument, UserRole
-from app.models.common import _convert_dates_for_mongo
 from app.schemas.inventory import CsvRowError, CsvUploadResponse, StockUpdateRequest
-from app.services.common import find_doc_by_id
+from app.services.common import find_row_by_id
 
 
 def _parse_csv_rows(content: bytes) -> tuple[list[str], list[dict[str, str]]]:
@@ -40,7 +38,6 @@ def _parse_csv_rows(content: bytes) -> tuple[list[str], list[dict[str, str]]]:
             (k.strip().lower() if k is not None else ""): (v.strip() if v is not None else "")
             for k, v in raw_row.items()
         }
-        # Skip completely blank trailing lines
         if any(val != "" for val in normalized_row.values()):
             rows.append(normalized_row)
 
@@ -64,21 +61,21 @@ def _parse_iso_date(value: str, field_name: str) -> date:
 
 
 async def _load_lookup_maps(
-    db: AsyncDatabase,
+    db: DatabaseSession,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Return lookup maps from id or lowercase name -> canonical document `_id`."""
-    facilities = await db[Collections.FACILITIES].find({}, {"_id": 1, "name": 1}).to_list(length=None)
-    medicines = await db[Collections.MEDICINES].find({}, {"_id": 1, "name": 1}).to_list(length=None)
+    """Return lookup maps from id or lowercase name -> canonical table `id`."""
+    facilities = await db.fetch_all(f"SELECT id, name FROM {Tables.FACILITIES}")
+    medicines = await db.fetch_all(f"SELECT id, name FROM {Tables.MEDICINES}")
 
     fac_map: dict[str, str] = {}
     for fac in facilities:
-        fid = str(fac["_id"])
+        fid = str(fac["id"])
         fac_map[fid] = fid
         fac_map[str(fac["name"]).strip().lower()] = fid
 
     med_map: dict[str, str] = {}
     for med in medicines:
-        mid = str(med["_id"])
+        mid = str(med["id"])
         med_map[mid] = mid
         med_map[str(med["name"]).strip().lower()] = mid
 
@@ -115,7 +112,7 @@ def _require_columns(headers: list[str], required_groups: list[tuple[str, ...]])
 
 
 async def process_inventory_csv(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     current_user: UserDocument,
     content: bytes,
 ) -> CsvUploadResponse:
@@ -224,27 +221,37 @@ async def process_inventory_csv(
             )
             continue
 
-        key = {
-            "facility_id": batch_doc.facility_id,
-            "medicine_id": batch_doc.medicine_id,
-            "batch_no": batch_doc.batch_no,
-        }
-        mongo_expiry = _convert_dates_for_mongo(batch_doc.expiry_date)
+        existing = await db.fetch_one(
+            f"""
+            SELECT id, reserved FROM {Tables.BATCHES}
+            WHERE facility_id = %s AND medicine_id = %s AND batch_no = %s
+            """,
+            (batch_doc.facility_id, batch_doc.medicine_id, batch_doc.batch_no),
+        )
 
         if has_reserved_col and row.get("reserved", "") != "":
-            res = await db[Collections.BATCHES].update_one(
-                key,
-                {
-                    "$set": {
-                        "quantity": batch_doc.quantity,
-                        "reserved": batch_doc.reserved,
-                        "expiry_date": mongo_expiry,
-                    }
-                },
-                upsert=True,
+            await db.execute(
+                f"""
+                INSERT INTO {Tables.BATCHES}
+                    (id, facility_id, medicine_id, batch_no, quantity, reserved, expiry_date)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (facility_id, medicine_id, batch_no)
+                DO UPDATE SET
+                    quantity = EXCLUDED.quantity,
+                    reserved = EXCLUDED.reserved,
+                    expiry_date = EXCLUDED.expiry_date
+                """,
+                (
+                    generate_id(),
+                    batch_doc.facility_id,
+                    batch_doc.medicine_id,
+                    batch_doc.batch_no,
+                    batch_doc.quantity,
+                    batch_doc.reserved,
+                    batch_doc.expiry_date,
+                ),
             )
         else:
-            existing = await db[Collections.BATCHES].find_one(key, {"reserved": 1})
             if existing is not None and int(existing.get("reserved", 0)) > batch_doc.quantity:
                 errors.append(
                     CsvRowError(
@@ -259,19 +266,27 @@ async def process_inventory_csv(
                 )
                 continue
 
-            res = await db[Collections.BATCHES].update_one(
-                {**key, "reserved": {"$lte": batch_doc.quantity}} if existing is not None else key,
-                {
-                    "$set": {
-                        "quantity": batch_doc.quantity,
-                        "expiry_date": mongo_expiry,
-                    },
-                    "$setOnInsert": {"reserved": 0},
-                },
-                upsert=existing is None,
+            await db.execute(
+                f"""
+                INSERT INTO {Tables.BATCHES}
+                    (id, facility_id, medicine_id, batch_no, quantity, reserved, expiry_date)
+                VALUES (%s, %s, %s, %s, %s, 0, %s)
+                ON CONFLICT (facility_id, medicine_id, batch_no)
+                DO UPDATE SET
+                    quantity = EXCLUDED.quantity,
+                    expiry_date = EXCLUDED.expiry_date
+                """,
+                (
+                    generate_id(),
+                    batch_doc.facility_id,
+                    batch_doc.medicine_id,
+                    batch_doc.batch_no,
+                    batch_doc.quantity,
+                    batch_doc.expiry_date,
+                ),
             )
 
-        if res.upserted_id is not None:
+        if existing is None:
             inserted += 1
         else:
             updated += 1
@@ -286,7 +301,7 @@ async def process_inventory_csv(
 
 
 async def process_consumption_csv(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     current_user: UserDocument,
     content: bytes,
 ) -> CsvUploadResponse:
@@ -390,22 +405,33 @@ async def process_consumption_csv(
             )
             continue
 
-        key = {
-            "facility_id": cons_doc.facility_id,
-            "medicine_id": cons_doc.medicine_id,
-            "date": _convert_dates_for_mongo(cons_doc.date),
-        }
-        res = await db[Collections.CONSUMPTION].update_one(
-            key,
-            {
-                "$set": {
-                    "quantity": cons_doc.quantity,
-                    "stocked_out": cons_doc.stocked_out,
-                }
-            },
-            upsert=True,
+        existing = await db.fetch_one(
+            f"""
+            SELECT id FROM {Tables.CONSUMPTION}
+            WHERE facility_id = %s AND medicine_id = %s AND date = %s
+            """,
+            (cons_doc.facility_id, cons_doc.medicine_id, cons_doc.date),
         )
-        if res.upserted_id is not None:
+        await db.execute(
+            f"""
+            INSERT INTO {Tables.CONSUMPTION}
+                (id, facility_id, medicine_id, date, quantity, stocked_out)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            ON CONFLICT (facility_id, medicine_id, date)
+            DO UPDATE SET
+                quantity = EXCLUDED.quantity,
+                stocked_out = EXCLUDED.stocked_out
+            """,
+            (
+                generate_id(),
+                cons_doc.facility_id,
+                cons_doc.medicine_id,
+                cons_doc.date,
+                cons_doc.quantity,
+                cons_doc.stocked_out,
+            ),
+        )
+        if existing is None:
             inserted += 1
         else:
             updated += 1
@@ -420,71 +446,62 @@ async def process_consumption_csv(
 
 
 async def update_batch_stock_atomically(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     current_user: UserDocument,
     batch_id: str,
     payload: StockUpdateRequest,
 ) -> BatchDocument:
     """Atomically update batch stock quantity and/or expiry date."""
-    existing = await find_doc_by_id(db[Collections.BATCHES], batch_id)
+    existing = await find_row_by_id(db, Tables.BATCHES, batch_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Batch not found")
 
     assert_facility_access(current_user, str(existing["facility_id"]))
 
-    set_fields: dict[str, Any] = {}
-    if payload.expiry_date is not None:
-        set_fields["expiry_date"] = datetime(
-            payload.expiry_date.year,
-            payload.expiry_date.month,
-            payload.expiry_date.day,
-            tzinfo=timezone.utc,
-        )
-
     if payload.quantity is not None:
-        set_fields["quantity"] = payload.quantity
-        updated_doc = await db[Collections.BATCHES].find_one_and_update(
-            {"_id": existing["_id"], "reserved": {"$lte": payload.quantity}},
-            {"$set": set_fields},
-            return_document=ReturnDocument.AFTER,
+        sets = ["quantity = %s"]
+        params: list[Any] = [payload.quantity]
+        if payload.expiry_date is not None:
+            sets.append("expiry_date = %s")
+            params.append(payload.expiry_date)
+        params.extend([existing["id"], payload.quantity])
+        updated_row = await db.fetch_one(
+            f"UPDATE {Tables.BATCHES} SET {', '.join(sets)} WHERE id = %s AND reserved <= %s RETURNING *",
+            params,
         )
-        if updated_doc is None:
+        if updated_row is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Stock quantity cannot be less than reserved stock",
             )
-        return BatchDocument.model_validate(updated_doc)
+        return BatchDocument.model_validate(updated_row)
 
     if payload.quantity_delta is not None:
         delta = payload.quantity_delta
-        query: dict[str, Any] = {
-            "_id": existing["_id"],
-            "$expr": {
-                "$and": [
-                    {"$gte": [{"$add": ["$quantity", delta]}, 0]},
-                    {"$gte": [{"$add": ["$quantity", delta]}, "$reserved"]},
-                ]
-            },
-        }
-        update_doc: dict[str, Any] = {"$inc": {"quantity": delta}}
-        if set_fields:
-            update_doc["$set"] = set_fields
-
-        updated_doc = await db[Collections.BATCHES].find_one_and_update(
-            query,
-            update_doc,
-            return_document=ReturnDocument.AFTER,
+        sets = ["quantity = quantity + %s"]
+        params = [delta]
+        if payload.expiry_date is not None:
+            sets.append("expiry_date = %s")
+            params.append(payload.expiry_date)
+        params.extend([existing["id"], delta, delta])
+        updated_row = await db.fetch_one(
+            f"""
+            UPDATE {Tables.BATCHES}
+            SET {', '.join(sets)}
+            WHERE id = %s AND (quantity + %s) >= 0 AND (quantity + %s) >= reserved
+            RETURNING *
+            """,
+            params,
         )
-        if updated_doc is None:
+        if updated_row is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Stock update would make quantity negative or less than reserved stock",
             )
-        return BatchDocument.model_validate(updated_doc)
+        return BatchDocument.model_validate(updated_row)
 
-    updated_doc = await db[Collections.BATCHES].find_one_and_update(
-        {"_id": existing["_id"]},
-        {"$set": set_fields},
-        return_document=ReturnDocument.AFTER,
+    updated_row = await db.fetch_one(
+        f"UPDATE {Tables.BATCHES} SET expiry_date = %s WHERE id = %s RETURNING *",
+        (payload.expiry_date, existing["id"]),
     )
-    return BatchDocument.model_validate(updated_doc)
+    return BatchDocument.model_validate(updated_row)

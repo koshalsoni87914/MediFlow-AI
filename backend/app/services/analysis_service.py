@@ -7,11 +7,10 @@ from typing import Any
 from uuid import uuid4
 
 from fastapi import HTTPException, status
-from pymongo import ReplaceOne
-from pymongo.asynchronous.database import AsyncDatabase
 
 from app.api.deps import facility_scope_filter, transfer_scope_filter
-from app.core.indexes import Collections
+from app.core.database import DatabaseSession
+from app.core.indexes import Tables, generate_id
 from app.models import (
     BatchDocument,
     ForecastDocument,
@@ -39,7 +38,7 @@ from app.schemas.analytics import (
     RiskItemResponse,
     RiskResponse,
 )
-from app.services.common import find_doc_by_id
+from app.services.common import find_row_by_id
 from app.services.explanations import generate_explanation
 from app.services.forecasting import (
     DailyConsumptionPoint,
@@ -63,9 +62,11 @@ RISK_SEVERITY_ORDER: dict[str, int] = {
 }
 
 
-def _to_date(value: date | datetime) -> date:
+def _to_date(value: date | datetime | str) -> date:
     if isinstance(value, datetime):
         return value.date()
+    if isinstance(value, str):
+        return date.fromisoformat(value[:10])
     return value
 
 
@@ -92,32 +93,32 @@ def _build_risk_facts(
     }
 
 
-async def get_reference_today(db: AsyncDatabase) -> date:
+async def get_reference_today(db: DatabaseSession) -> date:
     """Return the app's 'today' as the day after the latest consumption record (or date.today())."""
-    latest = await db[Collections.CONSUMPTION].find({}, {"date": 1}).sort([("date", -1)]).limit(1).to_list(length=1)
+    latest = await db.fetch_one(f"SELECT date FROM {Tables.CONSUMPTION} ORDER BY date DESC LIMIT 1")
     if not latest:
         return date.today()
-    return _to_date(latest[0]["date"]) + timedelta(days=1)
+    return _to_date(latest["date"]) + timedelta(days=1)
 
 
-async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
+async def run_baseline_analysis(db: DatabaseSession) -> AnalysisRunResponse:
     """Run baseline 28-day moving average forecasts and FEFO risk simulation across all pairs."""
     started = time.perf_counter()
 
-    facilities = await db[Collections.FACILITIES].find({}).to_list(length=None)
-    medicines = await db[Collections.MEDICINES].find({}).to_list(length=None)
+    facilities = await db.fetch_all(f"SELECT * FROM {Tables.FACILITIES}")
+    medicines = await db.fetch_all(f"SELECT * FROM {Tables.MEDICINES}")
     if not facilities or not medicines:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Cannot run analysis without facilities and medicines",
         )
 
-    settings_doc = await db[Collections.SETTINGS].find_one({})
+    settings_doc = await db.fetch_one(f"SELECT * FROM {Tables.SETTINGS} LIMIT 1")
     cfg = SettingsDocument.model_validate(settings_doc) if settings_doc else SettingsDocument()
 
-    consumption_docs = await db[Collections.CONSUMPTION].find(
-        {}, {"facility_id": 1, "medicine_id": 1, "date": 1, "quantity": 1, "stocked_out": 1}
-    ).to_list(length=None)
+    consumption_docs = await db.fetch_all(
+        f"SELECT facility_id, medicine_id, date, quantity, stocked_out FROM {Tables.CONSUMPTION}"
+    )
 
     max_cons_date: date | None = None
     cons_by_pair: dict[tuple[str, str], list[DailyConsumptionPoint]] = {}
@@ -136,7 +137,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
 
     reference_today = (max_cons_date + timedelta(days=1)) if max_cons_date else date.today()
 
-    batch_docs = await db[Collections.BATCHES].find({}).to_list(length=None)
+    batch_docs = await db.fetch_all(f"SELECT * FROM {Tables.BATCHES}")
     batches_by_pair: dict[tuple[str, str], list[StockBatchLot]] = {}
     batch_id_lookup: dict[tuple[str, str, str], str] = {}
     for doc in batch_docs:
@@ -144,7 +145,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
         fid_s = str(doc["facility_id"])
         mid_s = str(doc["medicine_id"])
         bno = str(doc["batch_no"])
-        batch_id_lookup[(fid_s, mid_s, bno)] = str(doc["_id"])
+        batch_id_lookup[(fid_s, mid_s, bno)] = str(doc["id"])
         batches_by_pair.setdefault((fid_s, mid_s), []).append(
             StockBatchLot(
                 batch_no=bno,
@@ -157,7 +158,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
         IncomingOrderStatus.PENDING.value,
         IncomingOrderStatus.IN_TRANSIT.value,
     }
-    order_docs = await db[Collections.INCOMING_ORDERS].find({}).to_list(length=None)
+    order_docs = await db.fetch_all(f"SELECT * FROM {Tables.INCOMING_ORDERS}")
     orders_by_pair: dict[tuple[str, str], list[IncomingStockLot]] = {}
     for doc in order_docs:
         if doc.get("status") not in active_order_statuses:
@@ -175,7 +176,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
         TransferStatus.APPROVED.value,
         TransferStatus.DISPATCHED.value,
     }
-    existing_transfers = await db[Collections.TRANSFERS].find({}).to_list(length=None)
+    existing_transfers = await db.fetch_all(f"SELECT * FROM {Tables.TRANSFERS}")
     inbound_transfers_by_pair: dict[tuple[str, str], list[IncomingStockLot]] = {}
     for tr in existing_transfers:
         if tr.get("status") not in active_transfer_statuses:
@@ -291,6 +292,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
             )
 
             f_doc = ForecastDocument(
+                _id=generate_id(),
                 facility_id=fid,
                 medicine_id=mid,
                 run_id=run_id,
@@ -300,9 +302,10 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
                 baseline_error=forecast_res.baseline_error,
                 xgboost_error=forecast_res.xgboost_error,
             )
-            forecast_inserts.append(f_doc.to_mongo())
+            forecast_inserts.append(f_doc.to_record(exclude_none=False, json_mode=True))
 
             r_doc = RiskDocument(
+                _id=generate_id(),
                 facility_id=fid,
                 medicine_id=mid,
                 level=risk_res.level,
@@ -342,6 +345,7 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
             )
             if proc_res.quantity > 0:
                 p_doc = ProcurementDocument(
+                    _id=generate_id(),
                     facility_id=fid,
                     medicine_id=mid,
                     quantity=proc_res.quantity,
@@ -386,24 +390,44 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
     risk_explanations = await asyncio.gather(
         *[_explain_limited("risk", facts, use_gem) for _, _, _, facts, use_gem in risk_models]
     )
-    risk_ops: list[ReplaceOne] = []
+    risk_rows: list[tuple[Any, ...]] = []
     for (fid, mid, r_doc, _, _), exp_text in zip(risk_models, risk_explanations):
         r_doc.explanation = exp_text
-        risk_ops.append(
-            ReplaceOne(
-                {"facility_id": fid, "medicine_id": mid},
-                r_doc.to_mongo(),
-                upsert=True,
+        risk_rows.append(
+            (
+                r_doc.id,
+                fid,
+                mid,
+                r_doc.level,
+                r_doc.stockout_date,
+                r_doc.expiry_units,
+                r_doc.run_id,
+                r_doc.days_of_cover,
+                r_doc.analyzed_at,
+                r_doc.explanation,
             )
         )
 
     proc_explanations = await asyncio.gather(
         *[_explain_limited("procurement", facts, True) for _, facts in procurement_models]
     )
-    procurement_inserts: list[dict[str, Any]] = []
+    procurement_rows: list[tuple[Any, ...]] = []
     for (p_doc, _), exp_text in zip(procurement_models, proc_explanations):
         p_doc.explanation = exp_text
-        procurement_inserts.append(p_doc.to_mongo())
+        procurement_rows.append(
+            (
+                p_doc.id,
+                p_doc.facility_id,
+                p_doc.medicine_id,
+                p_doc.quantity,
+                p_doc.order_by,
+                p_doc.run_id,
+                p_doc.usable_stock,
+                p_doc.incoming_orders_qty,
+                p_doc.approved_inbound_qty,
+                p_doc.explanation,
+            )
+        )
 
     transfer_facts_list: list[dict[str, Any]] = []
     for prop in proposals:
@@ -437,9 +461,10 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
         *[_explain_limited("transfer", facts, True) for facts in transfer_facts_list]
     )
 
-    transfer_inserts: list[dict[str, Any]] = []
+    transfer_rows: list[tuple[Any, ...]] = []
     for prop, exp_text in zip(proposals, transfer_explanations):
         t_doc = TransferDocument(
+            _id=generate_id(),
             from_id=prop.from_id,
             to_id=prop.to_id,
             medicine_id=prop.medicine_id,
@@ -469,21 +494,102 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
             arrival_date=prop.arrival_date,
             arrives_after_stockout=prop.arrives_after_stockout,
         )
-        transfer_inserts.append(t_doc.to_mongo())
+        transfer_rows.append(
+            (
+                t_doc.id,
+                t_doc.from_id,
+                t_doc.to_id,
+                t_doc.medicine_id,
+                [bl.model_dump(mode="json") for bl in t_doc.batch_lines],
+                t_doc.quantity,
+                t_doc.status,
+                t_doc.reason,
+                [h.model_dump(mode="json") for h in t_doc.history],
+                t_doc.run_id,
+                t_doc.distance_km,
+                t_doc.transit_days,
+                t_doc.arrival_date,
+                t_doc.arrives_after_stockout,
+                t_doc.explanation,
+            )
+        )
 
-    if forecast_inserts:
-        await db[Collections.FORECASTS].insert_many(forecast_inserts, ordered=False)
-    if risk_ops:
-        await db[Collections.RISKS].bulk_write(risk_ops, ordered=False)
+    async with db.transaction():
+        if forecast_inserts:
+            await db.execute_many(
+                f"""
+                INSERT INTO {Tables.FORECASTS} (
+                    id, facility_id, medicine_id, run_id,
+                    daily_values, model, error, baseline_error, xgboost_error
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                [
+                    (
+                        f["id"],
+                        f["facility_id"],
+                        f["medicine_id"],
+                        f["run_id"],
+                        f["daily_values"],
+                        f["model"],
+                        f["error"],
+                        f.get("baseline_error"),
+                        f.get("xgboost_error"),
+                    )
+                    for f in forecast_inserts
+                ],
+            )
+        if risk_rows:
+            await db.execute_many(
+                f"""
+                INSERT INTO {Tables.RISKS} (
+                    id, facility_id, medicine_id, level, stockout_date,
+                    expiry_units, run_id, days_of_cover, analyzed_at, explanation
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (facility_id, medicine_id)
+                DO UPDATE SET
+                    level = EXCLUDED.level,
+                    stockout_date = EXCLUDED.stockout_date,
+                    expiry_units = EXCLUDED.expiry_units,
+                    run_id = EXCLUDED.run_id,
+                    days_of_cover = EXCLUDED.days_of_cover,
+                    analyzed_at = EXCLUDED.analyzed_at,
+                    explanation = EXCLUDED.explanation
+                """,
+                risk_rows,
+            )
 
-    # Re-running analysis replaces ONLY open proposals without touching approved/dispatched/etc.
-    await db[Collections.TRANSFERS].delete_many({"status": TransferStatus.PROPOSED.value})
-    if transfer_inserts:
-        await db[Collections.TRANSFERS].insert_many(transfer_inserts, ordered=False)
+        # Re-running analysis replaces ONLY open proposals without touching approved/dispatched/etc.
+        await db.execute(
+            f"DELETE FROM {Tables.TRANSFERS} WHERE status = %s",
+            (TransferStatus.PROPOSED.value,),
+        )
+        if transfer_rows:
+            await db.execute_many(
+                f"""
+                INSERT INTO {Tables.TRANSFERS} (
+                    id, from_id, to_id, medicine_id, batch_lines, quantity,
+                    status, reason, history, run_id, distance_km, transit_days,
+                    arrival_date, arrives_after_stockout, explanation
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                transfer_rows,
+            )
 
-    await db[Collections.PROCUREMENT].delete_many({})
-    if procurement_inserts:
-        await db[Collections.PROCUREMENT].insert_many(procurement_inserts, ordered=False)
+        await db.execute(f"DELETE FROM {Tables.PROCUREMENT}")
+        if procurement_rows:
+            await db.execute_many(
+                f"""
+                INSERT INTO {Tables.PROCUREMENT} (
+                    id, facility_id, medicine_id, quantity, order_by, run_id,
+                    usable_stock, incoming_orders_qty, approved_inbound_qty, explanation
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                """,
+                procurement_rows,
+            )
 
     duration_ms = int((time.perf_counter() - started) * 1000)
     return AnalysisRunResponse(
@@ -494,14 +600,14 @@ async def run_baseline_analysis(db: AsyncDatabase) -> AnalysisRunResponse:
         risk_counts=risk_counts,
         model_counts=model_counts,
         total_expiry_risk_units=total_expiry_risk_units,
-        transfers_proposed=len(transfer_inserts),
-        procurement_recommended=len(procurement_inserts),
+        transfers_proposed=len(transfer_rows),
+        procurement_recommended=len(procurement_rows),
         duration_ms=duration_ms,
     )
 
 
 async def list_enriched_risks(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     scope_filter: dict[str, Any],
     *,
     medicine_id: str | None = None,
@@ -512,20 +618,31 @@ async def list_enriched_risks(
     page_size: int = 50,
 ) -> tuple[list[RiskItemResponse], int, int]:
     """Query risks enriched with facility, medicine, and usable stock, sorted by severity."""
-    query: dict[str, Any] = dict(scope_filter)
-    if medicine_id and medicine_id.strip():
-        query["medicine_id"] = medicine_id.strip()
-    if level is not None:
-        query["level"] = level.value
-    if expiry_risk_only:
-        query["expiry_units"] = {"$gt": 0}
+    clauses: list[str] = []
+    params: list[Any] = []
+    batch_clauses: list[str] = []
+    batch_params: list[Any] = []
 
-    facilities = await db[Collections.FACILITIES].find({}, {"_id": 1, "name": 1}).to_list(length=None)
-    medicines = await db[Collections.MEDICINES].find(
-        {}, {"_id": 1, "name": 1, "unit": 1, "lead_time_days": 1, "cold_chain": 1}
-    ).to_list(length=None)
-    fac_names = {str(f["_id"]): str(f["name"]) for f in facilities}
-    med_info = {str(m["_id"]): m for m in medicines}
+    if "facility_id" in scope_filter:
+        clauses.append("facility_id = %s")
+        params.append(scope_filter["facility_id"])
+        batch_clauses.append("facility_id = %s")
+        batch_params.append(scope_filter["facility_id"])
+    if medicine_id and medicine_id.strip():
+        clauses.append("medicine_id = %s")
+        params.append(medicine_id.strip())
+    if level is not None:
+        clauses.append("level = %s")
+        params.append(level.value)
+    if expiry_risk_only:
+        clauses.append("expiry_units > 0")
+
+    facilities = await db.fetch_all(f"SELECT id, name FROM {Tables.FACILITIES}")
+    medicines = await db.fetch_all(
+        f"SELECT id, name, unit, lead_time_days, cold_chain FROM {Tables.MEDICINES}"
+    )
+    fac_names = {str(f["id"]): str(f["name"]) for f in facilities}
+    med_info = {str(m["id"]): m for m in medicines}
 
     if search and search.strip():
         lowered = search.strip().lower()
@@ -533,20 +650,27 @@ async def list_enriched_risks(
         med_matches = [
             mid for mid, med in med_info.items() if lowered in str(med.get("name", "")).lower()
         ]
-        or_clauses: list[dict[str, Any]] = []
+        or_parts: list[str] = []
         if fac_matches:
-            or_clauses.append({"facility_id": {"$in": fac_matches}})
+            ph = ", ".join(["%s"] * len(fac_matches))
+            or_parts.append(f"facility_id IN ({ph})")
+            params.extend(fac_matches)
         if med_matches:
-            or_clauses.append({"medicine_id": {"$in": med_matches}})
-        if not or_clauses:
+            ph = ", ".join(["%s"] * len(med_matches))
+            or_parts.append(f"medicine_id IN ({ph})")
+            params.extend(med_matches)
+        if not or_parts:
             return [], 0, 0
-        query["$or"] = or_clauses
+        clauses.append(f"({' OR '.join(or_parts)})")
 
-    risk_docs = await db[Collections.RISKS].find(query).to_list(length=None)
+    where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    risk_docs = await db.fetch_all(f"SELECT * FROM {Tables.RISKS}{where_sql}", params)
 
-    batch_docs = await db[Collections.BATCHES].find(
-        scope_filter, {"facility_id": 1, "medicine_id": 1, "quantity": 1, "reserved": 1}
-    ).to_list(length=None)
+    batch_where_sql = f" WHERE {' AND '.join(batch_clauses)}" if batch_clauses else ""
+    batch_docs = await db.fetch_all(
+        f"SELECT facility_id, medicine_id, quantity, reserved FROM {Tables.BATCHES}{batch_where_sql}",
+        batch_params,
+    )
     usable_by_pair: dict[tuple[str, str], int] = {}
     for b in batch_docs:
         key = (str(b["facility_id"]), str(b["medicine_id"]))
@@ -595,54 +719,63 @@ async def list_enriched_risks(
 
 
 async def get_forecast_detail(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     facility_id: str,
     medicine_id: str,
 ) -> ForecastDetailResponse:
     """Return latest forecast, consumption history, and current risk for (facility, medicine)."""
-    fac_doc = await find_doc_by_id(db[Collections.FACILITIES], facility_id)
+    fac_doc = await find_row_by_id(db, Tables.FACILITIES, facility_id)
     if fac_doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Facility not found")
 
-    med_doc = await find_doc_by_id(db[Collections.MEDICINES], medicine_id)
+    med_doc = await find_row_by_id(db, Tables.MEDICINES, medicine_id)
     if med_doc is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Medicine not found")
 
-    fid = str(fac_doc["_id"])
-    mid = str(med_doc["_id"])
+    fid = str(fac_doc["id"])
+    mid = str(med_doc["id"])
 
-    latest_forecasts = (
-        await db[Collections.FORECASTS]
-        .find({"facility_id": fid, "medicine_id": mid})
-        .sort([("run_id", -1)])
-        .limit(1)
-        .to_list(length=1)
+    latest_forecast = await db.fetch_one(
+        f"""
+        SELECT * FROM {Tables.FORECASTS}
+        WHERE facility_id = %s AND medicine_id = %s
+        ORDER BY run_id DESC
+        LIMIT 1
+        """,
+        (fid, mid),
     )
-    if not latest_forecasts:
+    if latest_forecast is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="No forecast found for this facility and medicine. Run analysis first.",
         )
 
-    forecast_doc = ForecastDocument.model_validate(latest_forecasts[0])
-    risk_raw = await db[Collections.RISKS].find_one({"facility_id": fid, "medicine_id": mid})
+    forecast_doc = ForecastDocument.model_validate(latest_forecast)
+    risk_raw = await db.fetch_one(
+        f"SELECT * FROM {Tables.RISKS} WHERE facility_id = %s AND medicine_id = %s",
+        (fid, mid),
+    )
     risk_resp = RiskResponse.model_validate(risk_raw) if risk_raw else None
 
-    history_docs = (
-        await db[Collections.CONSUMPTION]
-        .find({"facility_id": fid, "medicine_id": mid})
-        .sort([("date", -1)])
-        .limit(90)
-        .to_list(length=90)
+    history_docs = await db.fetch_all(
+        f"""
+        SELECT * FROM {Tables.CONSUMPTION}
+        WHERE facility_id = %s AND medicine_id = %s
+        ORDER BY date DESC
+        LIMIT 90
+        """,
+        (fid, mid),
     )
     history_docs.reverse()
 
     reference_today = await get_reference_today(db)
-    batch_docs = (
-        await db[Collections.BATCHES]
-        .find({"facility_id": fid, "medicine_id": mid})
-        .sort([("expiry_date", 1)])
-        .to_list(length=None)
+    batch_docs = await db.fetch_all(
+        f"""
+        SELECT * FROM {Tables.BATCHES}
+        WHERE facility_id = %s AND medicine_id = %s
+        ORDER BY expiry_date ASC
+        """,
+        (fid, mid),
     )
     batches = [
         BatchResponse.model_validate(BatchDocument.model_validate(b).model_dump(by_alias=True))
@@ -682,7 +815,7 @@ async def get_forecast_detail(
 
 
 async def get_dashboard_summary(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     current_user: UserDocument,
     *,
     action_limit: int = 50,
@@ -703,18 +836,29 @@ async def get_dashboard_summary(
     watch_risks = sum(1 for item in items if item.level == RiskLevel.WATCH.value)
     units_at_expiry_risk = sum(item.expiry_units for item in items)
 
-    pending_query: dict[str, Any] = {**transfer_scope, "status": TransferStatus.PROPOSED.value}
-    pending_approvals = await db[Collections.TRANSFERS].count_documents(pending_query)
-
-    latest_risk = (
-        await db[Collections.RISKS]
-        .find(risk_scope, {"run_id": 1, "analyzed_at": 1})
-        .sort([("analyzed_at", -1), ("run_id", -1)])
-        .limit(1)
-        .to_list(length=1)
+    t_clauses = ["status = %s"]
+    t_params: list[Any] = [TransferStatus.PROPOSED.value]
+    if "$or" in transfer_scope and current_user.facility_id:
+        t_clauses.append("(from_id = %s OR to_id = %s)")
+        t_params.extend([current_user.facility_id, current_user.facility_id])
+    pending_row = await db.fetch_one(
+        f"SELECT COUNT(*) AS cnt FROM {Tables.TRANSFERS} WHERE {' AND '.join(t_clauses)}",
+        t_params,
     )
-    last_run_id = latest_risk[0].get("run_id") if latest_risk else None
-    last_run_at = latest_risk[0].get("analyzed_at") if latest_risk else None
+    pending_approvals = int(pending_row["cnt"]) if pending_row else 0
+
+    r_clauses: list[str] = []
+    r_params: list[Any] = []
+    if "facility_id" in risk_scope:
+        r_clauses.append("facility_id = %s")
+        r_params.append(risk_scope["facility_id"])
+    r_where = f" WHERE {' AND '.join(r_clauses)}" if r_clauses else ""
+    latest_risk = await db.fetch_one(
+        f"SELECT run_id, analyzed_at FROM {Tables.RISKS}{r_where} ORDER BY analyzed_at DESC, run_id DESC LIMIT 1",
+        r_params,
+    )
+    last_run_id = latest_risk.get("run_id") if latest_risk else None
+    last_run_at = latest_risk.get("analyzed_at") if latest_risk else None
     reference_today = (await get_reference_today(db)) if items else None
 
     actionable = [
@@ -784,33 +928,36 @@ async def get_dashboard_summary(
 
 
 async def recalculate_risk_for_pair(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     facility_id: str,
     medicine_id: str,
 ) -> RiskDocument | None:
     """Recalculate stockout and expiry risk for one (facility, medicine) pair after receipt."""
-    med_doc = await find_doc_by_id(db[Collections.MEDICINES], medicine_id)
+    med_doc = await find_row_by_id(db, Tables.MEDICINES, medicine_id)
     if med_doc is None:
         return None
 
-    latest_forecasts = (
-        await db[Collections.FORECASTS]
-        .find({"facility_id": facility_id, "medicine_id": medicine_id})
-        .sort([("run_id", -1)])
-        .limit(1)
-        .to_list(length=1)
+    latest_forecast = await db.fetch_one(
+        f"""
+        SELECT * FROM {Tables.FORECASTS}
+        WHERE facility_id = %s AND medicine_id = %s
+        ORDER BY run_id DESC
+        LIMIT 1
+        """,
+        (facility_id, medicine_id),
     )
-    if not latest_forecasts:
+    if latest_forecast is None:
         return None
 
-    forecast_doc = ForecastDocument.model_validate(latest_forecasts[0])
-    settings_doc = await db[Collections.SETTINGS].find_one({})
+    forecast_doc = ForecastDocument.model_validate(latest_forecast)
+    settings_doc = await db.fetch_one(f"SELECT * FROM {Tables.SETTINGS} LIMIT 1")
     cfg = SettingsDocument.model_validate(settings_doc) if settings_doc else SettingsDocument()
     reference_today = await get_reference_today(db)
 
-    batch_docs = await db[Collections.BATCHES].find(
-        {"facility_id": facility_id, "medicine_id": medicine_id}
-    ).to_list(length=None)
+    batch_docs = await db.fetch_all(
+        f"SELECT * FROM {Tables.BATCHES} WHERE facility_id = %s AND medicine_id = %s",
+        (facility_id, medicine_id),
+    )
     lots = [
         StockBatchLot(
             batch_no=str(b["batch_no"]),
@@ -824,9 +971,10 @@ async def recalculate_risk_for_pair(
         IncomingOrderStatus.PENDING.value,
         IncomingOrderStatus.IN_TRANSIT.value,
     }
-    order_docs = await db[Collections.INCOMING_ORDERS].find(
-        {"facility_id": facility_id, "medicine_id": medicine_id}
-    ).to_list(length=None)
+    order_docs = await db.fetch_all(
+        f"SELECT * FROM {Tables.INCOMING_ORDERS} WHERE facility_id = %s AND medicine_id = %s",
+        (facility_id, medicine_id),
+    )
     incoming_lots: list[IncomingStockLot] = [
         IncomingStockLot(
             quantity=float(o["quantity"]),
@@ -840,9 +988,10 @@ async def recalculate_risk_for_pair(
         TransferStatus.APPROVED.value,
         TransferStatus.DISPATCHED.value,
     }
-    inbound_docs = await db[Collections.TRANSFERS].find(
-        {"to_id": facility_id, "medicine_id": medicine_id}
-    ).to_list(length=None)
+    inbound_docs = await db.fetch_all(
+        f"SELECT * FROM {Tables.TRANSFERS} WHERE to_id = %s AND medicine_id = %s",
+        (facility_id, medicine_id),
+    )
     for tr in inbound_docs:
         if tr.get("status") not in active_transfer_statuses:
             continue
@@ -863,7 +1012,7 @@ async def recalculate_risk_for_pair(
     )
 
     analyzed_at = datetime.now(timezone.utc)
-    fac_doc = await find_doc_by_id(db[Collections.FACILITIES], facility_id)
+    fac_doc = await find_row_by_id(db, Tables.FACILITIES, facility_id)
     fac_name = str(fac_doc["name"]) if fac_doc else facility_id
     risk_exp, _ = await generate_explanation(
         "risk",
@@ -881,6 +1030,7 @@ async def recalculate_risk_for_pair(
     )
 
     updated_risk = RiskDocument(
+        _id=generate_id(),
         facility_id=facility_id,
         medicine_id=medicine_id,
         level=risk_res.level,
@@ -891,46 +1041,69 @@ async def recalculate_risk_for_pair(
         analyzed_at=analyzed_at,
         explanation=risk_exp,
     )
-    await db[Collections.RISKS].bulk_write(
-        [
-            ReplaceOne(
-                {"facility_id": facility_id, "medicine_id": medicine_id},
-                updated_risk.to_mongo(),
-                upsert=True,
-            )
-        ],
-        ordered=False,
+    await db.execute(
+        f"""
+        INSERT INTO {Tables.RISKS} (
+            id, facility_id, medicine_id, level, stockout_date,
+            expiry_units, run_id, days_of_cover, analyzed_at, explanation
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (facility_id, medicine_id)
+        DO UPDATE SET
+            level = EXCLUDED.level,
+            stockout_date = EXCLUDED.stockout_date,
+            expiry_units = EXCLUDED.expiry_units,
+            run_id = EXCLUDED.run_id,
+            days_of_cover = EXCLUDED.days_of_cover,
+            analyzed_at = EXCLUDED.analyzed_at,
+            explanation = EXCLUDED.explanation
+        """,
+        (
+            updated_risk.id,
+            updated_risk.facility_id,
+            updated_risk.medicine_id,
+            updated_risk.level,
+            updated_risk.stockout_date,
+            updated_risk.expiry_units,
+            updated_risk.run_id,
+            updated_risk.days_of_cover,
+            updated_risk.analyzed_at,
+            updated_risk.explanation,
+        ),
     )
     return updated_risk
 
 
 async def recalculate_procurement_for_pair(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     facility_id: str,
     medicine_id: str,
 ) -> ProcurementDocument | None:
     """Recalculate procurement recommendation for one (facility, medicine) pair."""
-    med_doc = await find_doc_by_id(db[Collections.MEDICINES], medicine_id)
+    med_doc = await find_row_by_id(db, Tables.MEDICINES, medicine_id)
     if med_doc is None:
         return None
 
-    latest_forecasts = (
-        await db[Collections.FORECASTS]
-        .find({"facility_id": facility_id, "medicine_id": medicine_id})
-        .sort([("run_id", -1)])
-        .limit(1)
-        .to_list(length=1)
+    latest_forecast = await db.fetch_one(
+        f"""
+        SELECT * FROM {Tables.FORECASTS}
+        WHERE facility_id = %s AND medicine_id = %s
+        ORDER BY run_id DESC
+        LIMIT 1
+        """,
+        (facility_id, medicine_id),
     )
-    if not latest_forecasts:
+    if latest_forecast is None:
         return None
 
-    forecast_doc = ForecastDocument.model_validate(latest_forecasts[0])
-    settings_doc = await db[Collections.SETTINGS].find_one({})
+    forecast_doc = ForecastDocument.model_validate(latest_forecast)
+    settings_doc = await db.fetch_one(f"SELECT * FROM {Tables.SETTINGS} LIMIT 1")
     cfg = SettingsDocument.model_validate(settings_doc) if settings_doc else SettingsDocument()
     reference_today = await get_reference_today(db)
 
-    risk_doc = await db[Collections.RISKS].find_one(
-        {"facility_id": facility_id, "medicine_id": medicine_id}
+    risk_doc = await db.fetch_one(
+        f"SELECT * FROM {Tables.RISKS} WHERE facility_id = %s AND medicine_id = %s",
+        (facility_id, medicine_id),
     )
     stockout_date = (
         _to_date(risk_doc["stockout_date"])
@@ -938,9 +1111,10 @@ async def recalculate_procurement_for_pair(
         else None
     )
 
-    batch_docs = await db[Collections.BATCHES].find(
-        {"facility_id": facility_id, "medicine_id": medicine_id}
-    ).to_list(length=None)
+    batch_docs = await db.fetch_all(
+        f"SELECT * FROM {Tables.BATCHES} WHERE facility_id = %s AND medicine_id = %s",
+        (facility_id, medicine_id),
+    )
     lots = [
         StockBatchLot(
             batch_no=str(b["batch_no"]),
@@ -954,9 +1128,10 @@ async def recalculate_procurement_for_pair(
         IncomingOrderStatus.PENDING.value,
         IncomingOrderStatus.IN_TRANSIT.value,
     }
-    order_docs = await db[Collections.INCOMING_ORDERS].find(
-        {"facility_id": facility_id, "medicine_id": medicine_id}
-    ).to_list(length=None)
+    order_docs = await db.fetch_all(
+        f"SELECT * FROM {Tables.INCOMING_ORDERS} WHERE facility_id = %s AND medicine_id = %s",
+        (facility_id, medicine_id),
+    )
     incoming_orders = [
         IncomingStockLot(
             quantity=float(o["quantity"]),
@@ -970,9 +1145,10 @@ async def recalculate_procurement_for_pair(
         TransferStatus.APPROVED.value,
         TransferStatus.DISPATCHED.value,
     }
-    inbound_docs = await db[Collections.TRANSFERS].find(
-        {"to_id": facility_id, "medicine_id": medicine_id}
-    ).to_list(length=None)
+    inbound_docs = await db.fetch_all(
+        f"SELECT * FROM {Tables.TRANSFERS} WHERE to_id = %s AND medicine_id = %s",
+        (facility_id, medicine_id),
+    )
     approved_inbound: list[IncomingStockLot] = []
     for tr in inbound_docs:
         if tr.get("status") not in active_transfer_statuses:
@@ -996,13 +1172,14 @@ async def recalculate_procurement_for_pair(
         safety_days=cfg.safety_days,
     )
 
-    await db[Collections.PROCUREMENT].delete_many(
-        {"facility_id": facility_id, "medicine_id": medicine_id}
+    await db.execute(
+        f"DELETE FROM {Tables.PROCUREMENT} WHERE facility_id = %s AND medicine_id = %s",
+        (facility_id, medicine_id),
     )
     if proc_res.quantity <= 0:
         return None
 
-    fac_doc = await find_doc_by_id(db[Collections.FACILITIES], facility_id)
+    fac_doc = await find_row_by_id(db, Tables.FACILITIES, facility_id)
     fac_name = str(fac_doc["name"]) if fac_doc else facility_id
     proc_exp, _ = await generate_explanation(
         "procurement",
@@ -1023,6 +1200,7 @@ async def recalculate_procurement_for_pair(
     )
 
     new_doc = ProcurementDocument(
+        _id=generate_id(),
         facility_id=facility_id,
         medicine_id=medicine_id,
         quantity=proc_res.quantity,
@@ -1033,12 +1211,32 @@ async def recalculate_procurement_for_pair(
         approved_inbound_qty=proc_res.approved_inbound_qty,
         explanation=proc_exp,
     )
-    await db[Collections.PROCUREMENT].insert_many([new_doc.to_mongo()], ordered=False)
+    await db.execute(
+        f"""
+        INSERT INTO {Tables.PROCUREMENT} (
+            id, facility_id, medicine_id, quantity, order_by, run_id,
+            usable_stock, incoming_orders_qty, approved_inbound_qty, explanation
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        """,
+        (
+            new_doc.id,
+            new_doc.facility_id,
+            new_doc.medicine_id,
+            new_doc.quantity,
+            new_doc.order_by,
+            new_doc.run_id,
+            new_doc.usable_stock,
+            new_doc.incoming_orders_qty,
+            new_doc.approved_inbound_qty,
+            new_doc.explanation,
+        ),
+    )
     return new_doc
 
 
 async def list_procurement_plan(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     *,
     facility_id: str | None = None,
     medicine_id: str | None = None,
@@ -1048,21 +1246,24 @@ async def list_procurement_plan(
     page_size: int = 50,
 ) -> tuple[list[ProcurementItemResponse], int, int]:
     """Query procurement recommendations enriched with facility/medicine metadata."""
-    query: dict[str, Any] = {}
+    clauses: list[str] = []
+    params: list[Any] = []
     if facility_id and facility_id.strip():
-        query["facility_id"] = facility_id.strip()
+        clauses.append("facility_id = %s")
+        params.append(facility_id.strip())
     if medicine_id and medicine_id.strip():
-        query["medicine_id"] = medicine_id.strip()
+        clauses.append("medicine_id = %s")
+        params.append(medicine_id.strip())
 
-    facilities = await db[Collections.FACILITIES].find({}, {"_id": 1, "name": 1}).to_list(length=None)
-    medicines = await db[Collections.MEDICINES].find(
-        {},
-        {"_id": 1, "name": 1, "unit": 1, "pack_size": 1, "lead_time_days": 1, "cold_chain": 1},
-    ).to_list(length=None)
-    fac_names = {str(f["_id"]): str(f["name"]) for f in facilities}
-    med_info = {str(m["_id"]): m for m in medicines}
+    facilities = await db.fetch_all(f"SELECT id, name FROM {Tables.FACILITIES}")
+    medicines = await db.fetch_all(
+        f"SELECT id, name, unit, pack_size, lead_time_days, cold_chain FROM {Tables.MEDICINES}"
+    )
+    fac_names = {str(f["id"]): str(f["name"]) for f in facilities}
+    med_info = {str(m["id"]): m for m in medicines}
 
-    docs = await db[Collections.PROCUREMENT].find(query).to_list(length=None)
+    where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    docs = await db.fetch_all(f"SELECT * FROM {Tables.PROCUREMENT}{where_sql}", params)
     reference_today = await get_reference_today(db)
 
     enriched: list[ProcurementItemResponse] = []

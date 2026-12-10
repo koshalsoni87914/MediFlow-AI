@@ -1,9 +1,7 @@
 import re
-from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Any
 
-from bson import ObjectId
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -23,19 +21,6 @@ def validate_non_blank(value: str, field_name: str = "value") -> str:
     if not cleaned:
         raise ValueError(f"{field_name} must not be empty")
     return cleaned
-
-
-def _convert_dates_for_mongo(obj: Any) -> Any:
-    """Recursively convert datetime.date values into UTC datetime.datetime for PyMongo."""
-    if isinstance(obj, datetime):
-        return obj
-    if isinstance(obj, date):
-        return datetime(obj.year, obj.month, obj.day, tzinfo=timezone.utc)
-    if isinstance(obj, list):
-        return [_convert_dates_for_mongo(item) for item in obj]
-    if isinstance(obj, dict):
-        return {k: _convert_dates_for_mongo(v) for k, v in obj.items()}
-    return obj
 
 
 class UserRole(str, Enum):
@@ -75,8 +60,8 @@ class TransferStatus(str, Enum):
     CANCELLED = "cancelled"
 
 
-class MongoDocument(BaseModel):
-    """Base model for MongoDB collection documents."""
+class DocumentModel(BaseModel):
+    """Base model for MediFlow AI database records."""
 
     id: str | None = Field(default=None, alias="_id")
 
@@ -88,17 +73,16 @@ class MongoDocument(BaseModel):
 
     @field_validator("id", mode="before")
     @classmethod
-    def coerce_object_id(cls, value: Any) -> str | None:
-        """Convert ObjectId instances to strings."""
+    def coerce_id(cls, value: Any) -> str | None:
+        """Convert identifier values to strings."""
         if value is None:
             return None
-        if isinstance(value, ObjectId):
-            return str(value)
         return str(value)
 
-    def to_mongo(self, *, exclude_none: bool = True) -> dict[str, Any]:
-        """Serialize model into a PyMongo-safe dictionary."""
-        data = self.model_dump(by_alias=True, exclude_none=exclude_none)
-        if data.get("_id") is None:
-            data.pop("_id", None)
-        return _convert_dates_for_mongo(data)
+    def to_record(self, *, exclude_none: bool = True, json_mode: bool = False) -> dict[str, Any]:
+        """Serialize model into a column-ready dict with `id` key for SQLAlchemy."""
+        mode = "json" if json_mode else "python"
+        data = self.model_dump(mode=mode, exclude_none=exclude_none)
+        if data.get("id") is None:
+            data.pop("id", None)
+        return data

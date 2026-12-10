@@ -2,7 +2,7 @@ from datetime import date, datetime, timezone
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models.common import MongoDocument, TransferStatus, validate_non_blank
+from app.models.common import DocumentModel, TransferStatus, validate_non_blank
 
 
 class TransferBatchLine(BaseModel):
@@ -68,5 +68,5 @@ class TransferBase(BaseModel):
         return self
 
 
-class TransferDocument(MongoDocument, TransferBase):
-    """MongoDB document model for the `transfers` collection."""
+class TransferDocument(DocumentModel, TransferBase):
+    """Database record model for the `transfers` table."""

@@ -1,13 +1,11 @@
 from collections.abc import Callable
 from typing import Any
 
-from bson import ObjectId
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pymongo.asynchronous.database import AsyncDatabase
 
-from app.core.database import get_db
-from app.core.indexes import Collections
+from app.core.database import DatabaseSession, get_db
+from app.core.indexes import Tables
 from app.core.security import TokenAuthError, decode_access_token
 from app.models import TransferDocument, UserDocument, UserRole
 
@@ -24,7 +22,7 @@ def _unauthorized(detail: str) -> HTTPException:
 
 async def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> UserDocument:
     """Authenticate the caller from an expiring Bearer JWT and load their user record."""
     if credentials is None or credentials.scheme.lower() != "bearer" or not credentials.credentials:
@@ -40,15 +38,11 @@ async def get_current_user(
             detail="Authentication is not configured",
         ) from exc
 
-    users_col = db[Collections.USERS]
-    user_doc = await users_col.find_one({"_id": payload.sub})
-    if user_doc is None and ObjectId.is_valid(payload.sub):
-        user_doc = await users_col.find_one({"_id": ObjectId(payload.sub)})
-
-    if user_doc is None:
+    user_row = await db.fetch_one(f"SELECT * FROM {Tables.USERS} WHERE id = %s", (payload.sub,))
+    if user_row is None:
         raise _unauthorized("User account not found")
 
-    return UserDocument.model_validate(user_doc)
+    return UserDocument.model_validate(user_row)
 
 
 def require_roles(*allowed_roles: UserRole) -> Callable[..., Any]:
@@ -133,7 +127,7 @@ def assert_transfer_access(
 
 
 def facility_scope_filter(user: UserDocument, facility_id: str | None = None) -> dict[str, Any]:
-    """Return a MongoDB filter scoping queries to the user's permitted facility."""
+    """Return a filter scoping queries to the user's permitted facility."""
     if facility_id is not None:
         assert_facility_access(user, facility_id)
         return {"facility_id": facility_id}
@@ -150,7 +144,7 @@ def facility_scope_filter(user: UserDocument, facility_id: str | None = None) ->
 
 
 def transfer_scope_filter(user: UserDocument) -> dict[str, Any]:
-    """Return a MongoDB filter scoping transfers to those linked to a pharmacist's facility."""
+    """Return a filter scoping transfers to those linked to a pharmacist's facility."""
     if user.role == UserRole.PHARMACIST.value:
         if not user.facility_id:
             raise HTTPException(

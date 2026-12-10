@@ -3,10 +3,9 @@ import io
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
-from pymongo.asynchronous.database import AsyncDatabase
 
 from app.api.deps import require_officer_or_admin
-from app.core.database import get_db
+from app.core.database import DatabaseSession, get_db
 from app.models import UserDocument
 from app.schemas import PaginatedResponse, ProcurementItemResponse
 from app.services.analysis_service import list_procurement_plan
@@ -23,7 +22,7 @@ async def get_procurement(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     _: UserDocument = Depends(require_officer_or_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> PaginatedResponse[ProcurementItemResponse]:
     """List purchase recommendations sorted by order-by urgency."""
     items, total, pages = await list_procurement_plan(
@@ -52,7 +51,7 @@ async def export_procurement_csv(
     overdue_only: bool = Query(default=False),
     search: str | None = Query(default=None),
     _: UserDocument = Depends(require_officer_or_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> StreamingResponse:
     """Export purchase recommendations as a downloadable CSV file."""
     items, _, _ = await list_procurement_plan(

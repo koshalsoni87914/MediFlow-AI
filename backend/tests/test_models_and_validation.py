@@ -1,7 +1,6 @@
-from datetime import date, datetime, timezone
+from datetime import date
 
 import pytest
-from bson import ObjectId
 from pydantic import ValidationError
 
 from app.models import (
@@ -39,19 +38,19 @@ from app.schemas import (
 )
 
 
-def test_all_prd_collection_models_valid_and_mongo_serialization() -> None:
-    oid = ObjectId()
+def test_all_prd_collection_models_valid_and_record_serialization() -> None:
+    uid = "507f1f77bcf86cd799439011"
     user = UserDocument(
-        _id=oid,
+        _id=uid,
         name="Dr. Asha Rao",
         email="  ASHA.Rao@Health.gov ",
         password_hash="hashed_pw",
         role=UserRole.DISTRICT_OFFICER,
         facility_id=None,
     )
-    assert user.id == str(oid)
+    assert user.id == uid
     assert user.email == "asha.rao@health.gov"
-    assert user.to_mongo()["_id"] == str(oid)
+    assert user.to_record()["id"] == uid
 
     user_resp = UserResponse.model_validate(user.model_dump(by_alias=True))
     assert "password_hash" not in user_resp.model_dump()
@@ -83,9 +82,8 @@ def test_all_prd_collection_models_valid_and_mongo_serialization() -> None:
         reserved=60,
         expiry_date=date(2027, 6, 30),
     )
-    mongo_batch = batch.to_mongo()
-    assert isinstance(mongo_batch["expiry_date"], datetime)
-    assert mongo_batch["expiry_date"] == datetime(2027, 6, 30, tzinfo=timezone.utc)
+    rec_batch = batch.to_record()
+    assert rec_batch["expiry_date"] == date(2027, 6, 30)
 
     consumption = ConsumptionDocument(
         facility_id="fac-1",

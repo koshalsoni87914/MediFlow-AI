@@ -1,20 +1,23 @@
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.indexes import Collections
+from app.core.indexes import Tables
 from app.main import app
-from tests.test_transfers import _login, _setup_acceptance_db
+from tests.db_test_helper import make_get_db_override, query_sqlite_all, setup_acceptance_test_db
+from tests.test_transfers import _login
 
 
-def test_end_to_end_acceptance_flow_and_hardening_guards(monkeypatch) -> None:
+def test_end_to_end_acceptance_flow_and_hardening_guards(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr(settings, "JWT_SECRET", "test-secret-key-for-mediflow-ai-jwt-signing")
     monkeypatch.setattr(settings, "JWT_ALGORITHM", "HS256")
     monkeypatch.setattr(settings, "JWT_EXPIRE_MINUTES", 60)
 
-    db, _, _, fac_a, fac_b, fac_c, med_x = _setup_acceptance_db()
+    mgr, db_path, _, _, fac_a, fac_b, fac_c, med_x = setup_acceptance_test_db(tmp_path)
 
-    app.dependency_overrides[get_db] = lambda: db
+    app.dependency_overrides[get_db] = make_get_db_override(mgr)
     try:
         with TestClient(app) as client:
             # 1. Health check
@@ -93,12 +96,12 @@ def test_end_to_end_acceptance_flow_and_hardening_guards(monkeypatch) -> None:
             assert client.post(f"/transfers/{tid}/dispatch", headers=pharm_b_hdr).status_code == 200
             assert client.post(f"/transfers/{tid}/receive", headers=pharm_a_hdr).status_code == 200
 
-            b_batches = [
-                b for b in db[Collections.BATCHES].docs if b["facility_id"] == fac_b.id
-            ]
-            a_batches = [
-                b for b in db[Collections.BATCHES].docs if b["facility_id"] == fac_a.id
-            ]
+            b_batches = query_sqlite_all(
+                db_path, f"SELECT * FROM {Tables.BATCHES} WHERE facility_id = ?", (fac_b.id,)
+            )
+            a_batches = query_sqlite_all(
+                db_path, f"SELECT * FROM {Tables.BATCHES} WHERE facility_id = ?", (fac_a.id,)
+            )
             assert sum(b["quantity"] for b in b_batches) == 83  # 100 - 17
             assert sum(b["quantity"] for b in a_batches) == 22  # 5 + 17
 
@@ -125,11 +128,24 @@ def test_end_to_end_acceptance_flow_and_hardening_guards(monkeypatch) -> None:
             assert big_resp.status_code == 413
 
             # 10c. CSV formula-injection cell sanitization
-            await_fac = db[Collections.FACILITIES].docs[0]
-            orig_name = await_fac["name"]
-            await_fac["name"] = "=HYPERLINK(\"http://evil\")"
+            orig_name = fac_a.name
+            assert (
+                client.patch(
+                    f"/admin/facilities/{fac_a.id}",
+                    json={"name": '=HYPERLINK("http://evil")'},
+                    headers=admin_hdr,
+                ).status_code
+                == 200
+            )
             csv_safe = client.get("/procurement/export", headers=officer_hdr).text
             assert "'=HYPERLINK" in csv_safe
-            await_fac["name"] = orig_name
+            assert (
+                client.patch(
+                    f"/admin/facilities/{fac_a.id}",
+                    json={"name": orig_name},
+                    headers=admin_hdr,
+                ).status_code
+                == 200
+            )
     finally:
         app.dependency_overrides.clear()

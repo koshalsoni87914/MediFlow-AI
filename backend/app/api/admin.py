@@ -1,14 +1,10 @@
-import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pymongo import ASCENDING, ReturnDocument
-from pymongo.asynchronous.database import AsyncDatabase
-from pymongo.errors import DuplicateKeyError
 
 from app.api.deps import require_admin
-from app.core.database import get_db
-from app.core.indexes import Collections
+from app.core.database import DatabaseSession, UniqueConstraintError, get_db
+from app.core.indexes import Tables, generate_id
 from app.core.security import hash_password
 from app.models import (
     FacilityDocument,
@@ -31,7 +27,7 @@ from app.schemas import (
     UserResponse,
     UserUpdate,
 )
-from app.services.common import find_doc_by_id, paginate_query
+from app.services.common import find_row_by_id, paginate_sql
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -48,27 +44,32 @@ async def list_users(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     _: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> PaginatedResponse[UserResponse]:
     """List users with optional role/search filters and pagination."""
-    query: dict[str, Any] = {}
+    clauses: list[str] = []
+    params: list[Any] = []
     if role is not None:
-        query["role"] = role.value
+        clauses.append("role = %s")
+        params.append(role.value)
     if search and search.strip():
-        pattern = re.escape(search.strip())
-        query["$or"] = [
-            {"name": {"$regex": pattern, "$options": "i"}},
-            {"email": {"$regex": pattern, "$options": "i"}},
-        ]
+        pat = f"%{search.strip()}%"
+        clauses.append("(LOWER(name) LIKE LOWER(%s) OR LOWER(email) LIKE LOWER(%s))")
+        params.extend([pat, pat])
 
-    docs, total, pages = await paginate_query(
-        db[Collections.USERS],
-        query,
-        sort=[("name", ASCENDING)],
+    rows, total, pages = await paginate_sql(
+        db,
+        Tables.USERS,
+        where_clauses=clauses,
+        params=params,
+        order_by="name ASC",
         page=page,
         page_size=page_size,
     )
-    items = [UserResponse.model_validate(UserDocument.model_validate(d).model_dump(by_alias=True)) for d in docs]
+    items = [
+        UserResponse.model_validate(UserDocument.model_validate(r).model_dump(by_alias=True))
+        for r in rows
+    ]
     return PaginatedResponse(items=items, total=total, page=page, page_size=page_size, pages=pages)
 
 
@@ -76,7 +77,7 @@ async def list_users(
 async def create_user(
     payload: UserCreate,
     _: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> UserResponse:
     """Create a user account with hashed password."""
     if payload.role == UserRole.PHARMACIST.value:
@@ -85,10 +86,13 @@ async def create_user(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Pharmacist users must have a facility_id",
             )
-        if await find_doc_by_id(db[Collections.FACILITIES], payload.facility_id) is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assigned facility not found")
+        if await find_row_by_id(db, Tables.FACILITIES, payload.facility_id) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Assigned facility not found"
+            )
 
     user = UserDocument(
+        _id=generate_id(),
         name=payload.name,
         email=payload.email,
         password_hash=hash_password(payload.password),
@@ -96,12 +100,29 @@ async def create_user(
         facility_id=payload.facility_id if payload.role == UserRole.PHARMACIST.value else None,
     )
     try:
-        res = await db[Collections.USERS].insert_one(user.to_mongo())
-    except DuplicateKeyError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered") from exc
+        created = await db.fetch_one(
+            f"""
+            INSERT INTO {Tables.USERS} (id, name, email, password_hash, role, facility_id)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (
+                user.id,
+                user.name,
+                user.email,
+                user.password_hash,
+                user.role,
+                user.facility_id,
+            ),
+        )
+    except UniqueConstraintError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Email is already registered"
+        ) from exc
 
-    created = await db[Collections.USERS].find_one({"_id": res.inserted_id})
-    return UserResponse.model_validate(UserDocument.model_validate(created).model_dump(by_alias=True))
+    return UserResponse.model_validate(
+        UserDocument.model_validate(created).model_dump(by_alias=True)
+    )
 
 
 @router.patch("/users/{user_id}", response_model=UserResponse)
@@ -109,10 +130,10 @@ async def update_user(
     user_id: str,
     payload: UserUpdate,
     _: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> UserResponse:
     """Update a user's profile, role, facility assignment, or password."""
-    existing = await find_doc_by_id(db[Collections.USERS], user_id)
+    existing = await find_row_by_id(db, Tables.USERS, user_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
 
@@ -130,40 +151,50 @@ async def update_user(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Pharmacist users must have a facility_id",
             )
-        if await find_doc_by_id(db[Collections.FACILITIES], target_facility) is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Assigned facility not found")
+        if await find_row_by_id(db, Tables.FACILITIES, target_facility) is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Assigned facility not found"
+            )
     elif "role" in updates:
         updates["facility_id"] = None
 
     if not updates:
-        return UserResponse.model_validate(UserDocument.model_validate(existing).model_dump(by_alias=True))
-
-    try:
-        updated = await db[Collections.USERS].find_one_and_update(
-            {"_id": existing["_id"]},
-            {"$set": updates},
-            return_document=ReturnDocument.AFTER,
+        return UserResponse.model_validate(
+            UserDocument.model_validate(existing).model_dump(by_alias=True)
         )
-    except DuplicateKeyError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered") from exc
 
-    return UserResponse.model_validate(UserDocument.model_validate(updated).model_dump(by_alias=True))
+    set_clause = ", ".join(f"{col} = %s" for col in updates)
+    try:
+        updated = await db.fetch_one(
+            f"UPDATE {Tables.USERS} SET {set_clause} WHERE id = %s RETURNING *",
+            (*updates.values(), existing["id"]),
+        )
+    except UniqueConstraintError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Email is already registered"
+        ) from exc
+
+    return UserResponse.model_validate(
+        UserDocument.model_validate(updated).model_dump(by_alias=True)
+    )
 
 
 @router.delete("/users/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_user(
     user_id: str,
     current_admin: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> None:
     """Delete a user account."""
-    existing = await find_doc_by_id(db[Collections.USERS], user_id)
+    existing = await find_row_by_id(db, Tables.USERS, user_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
-    if str(existing["_id"]) == current_admin.id:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot delete your own account")
+    if str(existing["id"]) == current_admin.id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Cannot delete your own account"
+        )
 
-    await db[Collections.USERS].delete_one({"_id": existing["_id"]})
+    await db.execute(f"DELETE FROM {Tables.USERS} WHERE id = %s", (existing["id"],))
 
 
 # ---------------------------------------------------------------------------
@@ -175,16 +206,24 @@ async def delete_user(
 async def create_facility(
     payload: FacilityCreate,
     _: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> FacilityResponse:
     """Create a healthcare facility."""
-    doc = FacilityDocument(**payload.model_dump())
+    doc = FacilityDocument(_id=generate_id(), **payload.model_dump())
     try:
-        res = await db[Collections.FACILITIES].insert_one(doc.to_mongo())
-    except DuplicateKeyError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Facility name already exists") from exc
+        created = await db.fetch_one(
+            f"""
+            INSERT INTO {Tables.FACILITIES} (id, name, type, latitude, longitude, has_cold_storage)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (doc.id, doc.name, doc.type, doc.latitude, doc.longitude, doc.has_cold_storage),
+        )
+    except UniqueConstraintError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Facility name already exists"
+        ) from exc
 
-    created = await db[Collections.FACILITIES].find_one({"_id": res.inserted_id})
     return FacilityResponse.model_validate(created)
 
 
@@ -193,10 +232,10 @@ async def update_facility(
     facility_id: str,
     payload: FacilityUpdate,
     _: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> FacilityResponse:
     """Update a healthcare facility."""
-    existing = await find_doc_by_id(db[Collections.FACILITIES], facility_id)
+    existing = await find_row_by_id(db, Tables.FACILITIES, facility_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Facility not found")
 
@@ -204,14 +243,16 @@ async def update_facility(
     if not updates:
         return FacilityResponse.model_validate(existing)
 
+    set_clause = ", ".join(f"{col} = %s" for col in updates)
     try:
-        updated = await db[Collections.FACILITIES].find_one_and_update(
-            {"_id": existing["_id"]},
-            {"$set": updates},
-            return_document=ReturnDocument.AFTER,
+        updated = await db.fetch_one(
+            f"UPDATE {Tables.FACILITIES} SET {set_clause} WHERE id = %s RETURNING *",
+            (*updates.values(), existing["id"]),
         )
-    except DuplicateKeyError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Facility name already exists") from exc
+    except UniqueConstraintError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Facility name already exists"
+        ) from exc
 
     return FacilityResponse.model_validate(updated)
 
@@ -220,24 +261,24 @@ async def update_facility(
 async def delete_facility(
     facility_id: str,
     _: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> None:
-    """Delete a healthcare facility if no batches or transfers reference it."""
-    existing = await find_doc_by_id(db[Collections.FACILITIES], facility_id)
+    """Delete a healthcare facility if no batches or users reference it."""
+    existing = await find_row_by_id(db, Tables.FACILITIES, facility_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Facility not found")
-    fid = str(existing["_id"])
-    if await db[Collections.BATCHES].find_one({"facility_id": fid}) is not None:
+    fid = str(existing["id"])
+    if await db.fetch_one(f"SELECT id FROM {Tables.BATCHES} WHERE facility_id = %s LIMIT 1", (fid,)):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Cannot delete facility with existing inventory batches",
         )
-    if await db[Collections.USERS].find_one({"facility_id": fid}) is not None:
+    if await db.fetch_one(f"SELECT id FROM {Tables.USERS} WHERE facility_id = %s LIMIT 1", (fid,)):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Cannot delete facility assigned to existing users",
         )
-    await db[Collections.FACILITIES].delete_one({"_id": existing["_id"]})
+    await db.execute(f"DELETE FROM {Tables.FACILITIES} WHERE id = %s", (fid,))
 
 
 # ---------------------------------------------------------------------------
@@ -249,16 +290,33 @@ async def delete_facility(
 async def create_medicine(
     payload: MedicineCreate,
     _: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> MedicineResponse:
     """Create an essential medicine catalog item."""
-    doc = MedicineDocument(**payload.model_dump())
+    doc = MedicineDocument(_id=generate_id(), **payload.model_dump())
     try:
-        res = await db[Collections.MEDICINES].insert_one(doc.to_mongo())
-    except DuplicateKeyError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Medicine name already exists") from exc
+        created = await db.fetch_one(
+            f"""
+            INSERT INTO {Tables.MEDICINES}
+                (id, name, form, unit, pack_size, cold_chain, lead_time_days)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (
+                doc.id,
+                doc.name,
+                doc.form,
+                doc.unit,
+                doc.pack_size,
+                doc.cold_chain,
+                doc.lead_time_days,
+            ),
+        )
+    except UniqueConstraintError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Medicine name already exists"
+        ) from exc
 
-    created = await db[Collections.MEDICINES].find_one({"_id": res.inserted_id})
     return MedicineResponse.model_validate(created)
 
 
@@ -267,10 +325,10 @@ async def update_medicine(
     medicine_id: str,
     payload: MedicineUpdate,
     _: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> MedicineResponse:
     """Update a medicine catalog item."""
-    existing = await find_doc_by_id(db[Collections.MEDICINES], medicine_id)
+    existing = await find_row_by_id(db, Tables.MEDICINES, medicine_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Medicine not found")
 
@@ -278,14 +336,16 @@ async def update_medicine(
     if not updates:
         return MedicineResponse.model_validate(existing)
 
+    set_clause = ", ".join(f"{col} = %s" for col in updates)
     try:
-        updated = await db[Collections.MEDICINES].find_one_and_update(
-            {"_id": existing["_id"]},
-            {"$set": updates},
-            return_document=ReturnDocument.AFTER,
+        updated = await db.fetch_one(
+            f"UPDATE {Tables.MEDICINES} SET {set_clause} WHERE id = %s RETURNING *",
+            (*updates.values(), existing["id"]),
         )
-    except DuplicateKeyError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Medicine name already exists") from exc
+    except UniqueConstraintError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Medicine name already exists"
+        ) from exc
 
     return MedicineResponse.model_validate(updated)
 
@@ -294,19 +354,19 @@ async def update_medicine(
 async def delete_medicine(
     medicine_id: str,
     _: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> None:
     """Delete a medicine catalog item if no batches reference it."""
-    existing = await find_doc_by_id(db[Collections.MEDICINES], medicine_id)
+    existing = await find_row_by_id(db, Tables.MEDICINES, medicine_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Medicine not found")
-    mid = str(existing["_id"])
-    if await db[Collections.BATCHES].find_one({"medicine_id": mid}) is not None:
+    mid = str(existing["id"])
+    if await db.fetch_one(f"SELECT id FROM {Tables.BATCHES} WHERE medicine_id = %s LIMIT 1", (mid,)):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Cannot delete medicine with existing inventory batches",
         )
-    await db[Collections.MEDICINES].delete_one({"_id": existing["_id"]})
+    await db.execute(f"DELETE FROM {Tables.MEDICINES} WHERE id = %s", (mid,))
 
 
 # ---------------------------------------------------------------------------
@@ -317,38 +377,56 @@ async def delete_medicine(
 @router.get("/settings", response_model=SettingsResponse)
 async def get_settings(
     _: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> SettingsResponse:
     """Return platform analysis threshold settings."""
-    doc = await db[Collections.SETTINGS].find_one({})
-    if doc is None:
+    row = await db.fetch_one(f"SELECT * FROM {Tables.SETTINGS} LIMIT 1")
+    if row is None:
         defaults = SettingsDocument()
         return SettingsResponse(**defaults.model_dump())
-    return SettingsResponse.model_validate(doc)
+    return SettingsResponse.model_validate(row)
 
 
 @router.put("/settings", response_model=SettingsResponse)
 async def update_settings(
     payload: SettingsUpdate,
     _: UserDocument = Depends(require_admin),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> SettingsResponse:
     """Update platform analysis threshold settings."""
-    existing = await db[Collections.SETTINGS].find_one({})
+    existing = await db.fetch_one(f"SELECT * FROM {Tables.SETTINGS} LIMIT 1")
     updates = payload.model_dump(exclude_unset=True)
 
     if existing is None:
-        doc = SettingsDocument(**updates)
-        res = await db[Collections.SETTINGS].insert_one(doc.to_mongo())
-        created = await db[Collections.SETTINGS].find_one({"_id": res.inserted_id})
+        doc = SettingsDocument(_id=generate_id(), **updates)
+        created = await db.fetch_one(
+            f"""
+            INSERT INTO {Tables.SETTINGS} (
+                id, safety_days, max_distance_km, min_shelf_life_days,
+                review_days, donor_surplus_horizon_days, critical_days, watch_buffer_days
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (
+                doc.id,
+                doc.safety_days,
+                doc.max_distance_km,
+                doc.min_shelf_life_days,
+                doc.review_days,
+                doc.donor_surplus_horizon_days,
+                doc.critical_days,
+                doc.watch_buffer_days,
+            ),
+        )
         return SettingsResponse.model_validate(created)
 
     if not updates:
         return SettingsResponse.model_validate(existing)
 
-    updated = await db[Collections.SETTINGS].find_one_and_update(
-        {"_id": existing["_id"]},
-        {"$set": updates},
-        return_document=ReturnDocument.AFTER,
+    set_clause = ", ".join(f"{col} = %s" for col in updates)
+    updated = await db.fetch_one(
+        f"UPDATE {Tables.SETTINGS} SET {set_clause} WHERE id = %s RETURNING *",
+        (*updates.values(), existing["id"]),
     )
     return SettingsResponse.model_validate(updated)

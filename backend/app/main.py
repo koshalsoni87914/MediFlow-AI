@@ -11,18 +11,18 @@ from app.api.procurement import router as procurement_router
 from app.api.reference import router as reference_router
 from app.api.transfers import router as transfers_router
 from app.core.config import settings
-from app.core.database import mongo_manager
+from app.core.database import db_manager
 from app.schemas.health import DatabaseHealth, HealthResponse
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     """Manage startup and shutdown resources."""
-    await mongo_manager.connect()
+    await db_manager.connect()
     try:
         yield
     finally:
-        await mongo_manager.close()
+        await db_manager.close()
 
 
 app = FastAPI(title="MediFlow AI API", version="0.1.0", lifespan=lifespan)
@@ -47,12 +47,12 @@ app.include_router(procurement_router)
 
 @app.get("/health", response_model=HealthResponse)
 async def health_check() -> HealthResponse:
-    """Return service and database health status."""
-    db_health = DatabaseHealth(**(await mongo_manager.check_health()))
+    """Return service and Supabase PostgreSQL database health status."""
+    db_health = DatabaseHealth(**(await db_manager.check_health()))
     overall_status = "degraded" if db_health.status == "disconnected" else "ok"
     return HealthResponse(
         status=overall_status,
         service="MediFlow AI",
-        db_name=settings.DB_NAME,
+        db_name=db_manager.db_name,
         database=db_health,
     )

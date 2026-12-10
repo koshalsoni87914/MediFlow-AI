@@ -1,11 +1,9 @@
-from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from pathlib import Path
 
 import pytest
-from bson import ObjectId
 
-from app.core.indexes import Collections
+from app.core.indexes import Tables
 from app.models import RiskLevel, TransferStatus
 from app.services.analysis_service import run_baseline_analysis
 from app.services.redistribution import (
@@ -16,6 +14,7 @@ from app.services.redistribution import (
 )
 from app.services.risk import IncomingStockLot, StockBatchLot
 from scripts.seed import build_acceptance_dataset
+from tests.db_test_helper import make_test_db_manager, seed_sqlite_sync
 
 
 def _fac(fid: str, lat: float, lon: float, cold: bool = True) -> FacilityMeta:
@@ -256,96 +255,15 @@ def test_split_donors_and_expiry_risk_preference() -> None:
     assert proposals[1].quantity == 9
 
 
-class StubCursor:
-    def __init__(self, docs: list[dict[str, Any]]) -> None:
-        self._docs = docs
-
-    def sort(self, spec: list[tuple[str, int]]) -> "StubCursor":
-        for field, direction in reversed(spec):
-            self._docs.sort(key=lambda d: (d.get(field) is not None, d.get(field)), reverse=(direction < 0))
-        return self
-
-    def limit(self, n: int) -> "StubCursor":
-        self._docs = self._docs[:n]
-        return self
-
-    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
-        docs = self._docs if length is None else self._docs[:length]
-        return [deepcopy(d) for d in docs]
-
-
-class StubCollection:
-    def __init__(self, docs: list[dict[str, Any]] | None = None) -> None:
-        self.docs = []
-        for d in docs or []:
-            copy_d = deepcopy(d)
-            if "_id" not in copy_d or copy_d["_id"] is None:
-                copy_d["_id"] = str(ObjectId())
-            self.docs.append(copy_d)
-
-    @staticmethod
-    def _matches(doc: dict[str, Any], query: dict[str, Any]) -> bool:
-        for k, v in query.items():
-            if doc.get(k) != v:
-                return False
-        return True
-
-    def find(self, query: dict[str, Any] | None = None, projection: dict[str, int] | None = None) -> StubCursor:
-        matched = [deepcopy(d) for d in self.docs if self._matches(d, query or {})]
-        if projection:
-            keys = {k for k, v in projection.items() if v} | {"_id"}
-            matched = [{k: v for k, v in d.items() if k in keys} for d in matched]
-        return StubCursor(matched)
-
-    async def find_one(self, query: dict[str, Any]) -> dict[str, Any] | None:
-        for d in self.docs:
-            if self._matches(d, query):
-                return deepcopy(d)
-        return None
-
-    async def insert_many(self, new_docs: list[dict[str, Any]], ordered: bool = False) -> None:
-        for d in new_docs:
-            copy_d = deepcopy(d)
-            if "_id" not in copy_d or copy_d["_id"] is None:
-                copy_d["_id"] = str(ObjectId())
-            self.docs.append(copy_d)
-
-    async def delete_many(self, query: dict[str, Any]) -> None:
-        self.docs = [d for d in self.docs if not self._matches(d, query)]
-
-    async def bulk_write(self, ops: list[Any], ordered: bool = False) -> None:
-        for op in ops:
-            filt = op._filter
-            replacement = deepcopy(op._doc)
-            replaced = False
-            for idx, existing in enumerate(self.docs):
-                if self._matches(existing, filt):
-                    replacement["_id"] = existing["_id"]
-                    self.docs[idx] = replacement
-                    replaced = True
-                    break
-            if not replaced:
-                if "_id" not in replacement or replacement["_id"] is None:
-                    replacement["_id"] = str(ObjectId())
-                self.docs.append(replacement)
-
-
-class StubDB:
-    def __init__(self, cols: dict[str, StubCollection]) -> None:
-        self._cols = cols
-
-    def __getitem__(self, name: str) -> StubCollection:
-        return self._cols[name]
-
-
 @pytest.mark.anyio
-async def test_acceptance_seed_proposes_17_from_b_earlier_batch_and_preserves_approved() -> None:
+async def test_acceptance_seed_proposes_17_from_b_earlier_batch_and_preserves_approved(
+    tmp_path: Path,
+) -> None:
     ref_today = date(2026, 12, 10)
     ds = build_acceptance_dataset(reference_today=ref_today)
     fac_a, fac_b, fac_c = ds.facilities
     med_x = ds.medicines[0]
 
-    # Seed one stale 'proposed' transfer (must be replaced) and one 'approved' transfer (must stay untouched)
     stale_proposed = {
         "_id": "old-prop-1",
         "from_id": fac_c.id,
@@ -370,49 +288,41 @@ async def test_acceptance_seed_proposes_17_from_b_earlier_batch_and_preserves_ap
         "history": [],
     }
 
-    db = StubDB(
-        {
-            Collections.USERS: StubCollection([u.to_mongo() for u in ds.users]),
-            Collections.FACILITIES: StubCollection([f.to_mongo() for f in ds.facilities]),
-            Collections.MEDICINES: StubCollection([m.to_mongo() for m in ds.medicines]),
-            Collections.BATCHES: StubCollection([b.to_mongo() for b in ds.batches]),
-            Collections.CONSUMPTION: StubCollection([c.to_mongo() for c in ds.consumption]),
-            Collections.INCOMING_ORDERS: StubCollection([]),
-            Collections.FORECASTS: StubCollection([]),
-            Collections.RISKS: StubCollection([]),
-            Collections.TRANSFERS: StubCollection([stale_proposed, existing_approved]),
-            Collections.PROCUREMENT: StubCollection([]),
-            Collections.SETTINGS: StubCollection([ds.settings.to_mongo()]),
-        }
-    )
+    db_file = tmp_path / "redist.db"
+    seed_sqlite_sync(db_file, ds, extra_transfers=[stale_proposed, existing_approved])
+    mgr = make_test_db_manager(db_file)
+    db = mgr.create_session()
+    try:
+        summary = await run_baseline_analysis(db)
+        assert summary.transfers_proposed == 1
 
-    summary = await run_baseline_analysis(db)
-    assert summary.transfers_proposed == 1
+        transfers = await db.fetch_all(f"SELECT * FROM {Tables.TRANSFERS}")
+        assert all(t["_id"] != "old-prop-1" for t in transfers)
 
-    transfers = db[Collections.TRANSFERS].docs
-    assert all(t["_id"] != "old-prop-1" for t in transfers)
+        approved = [t for t in transfers if t["status"] == TransferStatus.APPROVED.value]
+        assert len(approved) == 1
+        assert approved[0]["_id"] == "keep-appr-1"
 
-    approved = [t for t in transfers if t["status"] == TransferStatus.APPROVED.value]
-    assert len(approved) == 1
-    assert approved[0]["_id"] == "keep-appr-1"
+        proposed = [t for t in transfers if t["status"] == TransferStatus.PROPOSED.value]
+        assert len(proposed) == 1
+        prop = proposed[0]
+        assert prop["from_id"] == fac_b.id
+        assert prop["to_id"] == fac_a.id
+        assert prop["medicine_id"] == med_x.id
+        assert prop["quantity"] == 17
+        assert len(prop["batch_lines"]) == 1
+        assert prop["batch_lines"][0]["batch_no"] == "ACC-B-01"
+        assert prop["batch_lines"][0]["quantity"] == 17
+        assert prop["transit_days"] == 1
+        assert prop["arrives_after_stockout"] is False
 
-    proposed = [t for t in transfers if t["status"] == TransferStatus.PROPOSED.value]
-    assert len(proposed) == 1
-    prop = proposed[0]
-    assert prop["from_id"] == fac_b.id
-    assert prop["to_id"] == fac_a.id
-    assert prop["medicine_id"] == med_x.id
-    assert prop["quantity"] == 17
-    assert len(prop["batch_lines"]) == 1
-    assert prop["batch_lines"][0]["batch_no"] == "ACC-B-01"  # B's earlier (30-day) batch
-    assert prop["batch_lines"][0]["quantity"] == 17
-    assert prop["transit_days"] == 1
-    assert prop["arrives_after_stockout"] is False
-
-    # Re-running analysis again replaces the open proposal cleanly without duplicating
-    await run_baseline_analysis(db)
-    proposed_after_rerun = [
-        t for t in db[Collections.TRANSFERS].docs if t["status"] == TransferStatus.PROPOSED.value
-    ]
-    assert len(proposed_after_rerun) == 1
-    assert len([t for t in db[Collections.TRANSFERS].docs if t["status"] == TransferStatus.APPROVED.value]) == 1
+        # Re-running analysis again replaces the open proposal cleanly without duplicating
+        await run_baseline_analysis(db)
+        transfers_after = await db.fetch_all(f"SELECT * FROM {Tables.TRANSFERS}")
+        proposed_after_rerun = [
+            t for t in transfers_after if t["status"] == TransferStatus.PROPOSED.value
+        ]
+        assert len(proposed_after_rerun) == 1
+        assert len([t for t in transfers_after if t["status"] == TransferStatus.APPROVED.value]) == 1
+    finally:
+        await db.close()

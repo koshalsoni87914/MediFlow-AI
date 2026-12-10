@@ -1,4 +1,5 @@
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -17,69 +18,39 @@ from app.api.deps import (
 )
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.indexes import Collections
+from app.core.indexes import Tables
 from app.core.security import create_access_token, decode_access_token, hash_password
 from app.main import app
 from app.models import TransferDocument, TransferStatus, UserDocument, UserRole
-
-
-class FakeUsersCollection:
-    """In-memory async stub for the MongoDB `users` collection."""
-
-    def __init__(self, users: list[dict[str, Any]]) -> None:
-        self._users = users
-
-    async def find_one(self, query: dict[str, Any]) -> dict[str, Any] | None:
-        for user in self._users:
-            if all(user.get(k) == v for k, v in query.items()):
-                return dict(user)
-        return None
-
-
-class FakeDB:
-    """In-memory async stub for AsyncDatabase."""
-
-    def __init__(self, users: list[dict[str, Any]]) -> None:
-        self._collections = {Collections.USERS: FakeUsersCollection(users)}
-
-    def __getitem__(self, name: str) -> Any:
-        return self._collections[name]
+from tests.db_test_helper import make_get_db_override, make_test_db_manager, seed_sqlite_sync
 
 
 @pytest.fixture
-def auth_client(monkeypatch):
+def auth_client(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(settings, "JWT_SECRET", "test-secret-key-for-mediflow-ai-jwt-signing")
     monkeypatch.setattr(settings, "JWT_ALGORITHM", "HS256")
     monkeypatch.setattr(settings, "JWT_EXPIRE_MINUTES", 60)
 
+    db_file = tmp_path / "auth_test.db"
+    seed_sqlite_sync(db_file, None)
+    mgr = make_test_db_manager(db_file)
+
     pw_hash = hash_password("CorrectPass123!")
-    users_data = [
-        {
-            "_id": "user-admin-1",
-            "name": "Admin User",
-            "email": "admin@mediflow.ai",
-            "password_hash": pw_hash,
-            "role": UserRole.ADMIN.value,
-            "facility_id": None,
-        },
-        {
-            "_id": "user-officer-1",
-            "name": "District Officer",
-            "email": "officer@mediflow.ai",
-            "password_hash": pw_hash,
-            "role": UserRole.DISTRICT_OFFICER.value,
-            "facility_id": None,
-        },
-        {
-            "_id": "user-pharm-a",
-            "name": "Pharmacist A",
-            "email": "pharma@mediflow.ai",
-            "password_hash": pw_hash,
-            "role": UserRole.PHARMACIST.value,
-            "facility_id": "fac-a",
-        },
-    ]
-    fake_db = FakeDB(users_data)
+    import sqlite3
+
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.executemany(
+            f"INSERT INTO {Tables.USERS} (id, name, email, password_hash, role, facility_id) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("user-admin-1", "Admin User", "admin@mediflow.ai", pw_hash, UserRole.ADMIN.value, None),
+                ("user-officer-1", "District Officer", "officer@mediflow.ai", pw_hash, UserRole.DISTRICT_OFFICER.value, None),
+                ("user-pharm-a", "Pharmacist A", "pharma@mediflow.ai", pw_hash, UserRole.PHARMACIST.value, "fac-a"),
+            ],
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
     # Mount a temporary test-only router to exercise role and scope dependencies via FastAPI
     test_router = APIRouter(prefix="/_test_rbac")
@@ -118,7 +89,7 @@ def auth_client(monkeypatch):
         return {"ok": True, "user_id": user.id}
 
     app.include_router(test_router)
-    app.dependency_overrides[get_db] = lambda: fake_db
+    app.dependency_overrides[get_db] = make_get_db_override(mgr)
     try:
         with TestClient(app) as client:
             yield client

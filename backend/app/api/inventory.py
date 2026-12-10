@@ -1,11 +1,7 @@
-import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from pymongo import ASCENDING
-from pymongo.asynchronous.database import AsyncDatabase
-from pymongo.errors import DuplicateKeyError
 
 from app.api.deps import (
     assert_facility_access,
@@ -13,8 +9,8 @@ from app.api.deps import (
     require_any_authenticated,
     require_roles,
 )
-from app.core.database import get_db
-from app.core.indexes import Collections
+from app.core.database import DatabaseSession, UniqueConstraintError, get_db
+from app.core.indexes import Tables, generate_id
 from app.models import BatchDocument, UserDocument, UserRole
 from app.schemas import (
     BatchCreate,
@@ -25,7 +21,7 @@ from app.schemas import (
     StockUpdateRequest,
 )
 from app.services.analysis_service import get_reference_today
-from app.services.common import find_doc_by_id, paginate_query
+from app.services.common import find_row_by_id, paginate_sql
 from app.services.inventory_service import (
     process_consumption_csv,
     process_inventory_csv,
@@ -49,31 +45,35 @@ async def list_inventory(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     current_user: UserDocument = Depends(require_any_authenticated),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> PaginatedResponse[InventoryItemResponse]:
     """List batch-level inventory scoped by role with filtering and pagination."""
-    query: dict[str, Any] = facility_scope_filter(current_user, facility_id)
+    scope = facility_scope_filter(current_user, facility_id)
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if "facility_id" in scope:
+        clauses.append("facility_id = %s")
+        params.append(scope["facility_id"])
 
     if medicine_id and medicine_id.strip():
-        query["medicine_id"] = medicine_id.strip()
+        clauses.append("medicine_id = %s")
+        params.append(medicine_id.strip())
 
     if in_stock_only:
-        query["quantity"] = {"$gt": 0}
+        clauses.append("quantity > 0")
 
     if expiring_within_days is not None:
         ref_today = await get_reference_today(db)
         cutoff = ref_today + timedelta(days=expiring_within_days)
-        query["expiry_date"] = {
-            "$lte": datetime(cutoff.year, cutoff.month, cutoff.day, 23, 59, 59, tzinfo=timezone.utc)
-        }
+        clauses.append("expiry_date <= %s")
+        params.append(cutoff)
 
-    facilities = await db[Collections.FACILITIES].find({}, {"_id": 1, "name": 1}).to_list(length=None)
-    medicines = await db[Collections.MEDICINES].find(
-        {}, {"_id": 1, "name": 1, "unit": 1, "cold_chain": 1}
-    ).to_list(length=None)
+    facilities = await db.fetch_all(f"SELECT id, name FROM {Tables.FACILITIES}")
+    medicines = await db.fetch_all(f"SELECT id, name, unit, cold_chain FROM {Tables.MEDICINES}")
 
-    fac_names = {str(f["_id"]): str(f["name"]) for f in facilities}
-    med_info = {str(m["_id"]): m for m in medicines}
+    fac_names = {str(f["id"]): str(f["name"]) for f in facilities}
+    med_info = {str(m["id"]): m for m in medicines}
 
     if search and search.strip():
         term = search.strip()
@@ -82,42 +82,39 @@ async def list_inventory(
         matching_med_ids = [
             mid for mid, med in med_info.items() if lowered in str(med.get("name", "")).lower()
         ]
-        or_clauses: list[dict[str, Any]] = [
-            {"batch_no": {"$regex": re.escape(term), "$options": "i"}},
-        ]
+        or_parts = ["LOWER(batch_no) LIKE LOWER(%s)"]
+        params.append(f"%{term}%")
         if matching_fac_ids:
-            or_clauses.append({"facility_id": {"$in": matching_fac_ids}})
+            placeholders = ", ".join(["%s"] * len(matching_fac_ids))
+            or_parts.append(f"facility_id IN ({placeholders})")
+            params.extend(matching_fac_ids)
         if matching_med_ids:
-            or_clauses.append({"medicine_id": {"$in": matching_med_ids}})
-        query["$or"] = or_clauses
+            placeholders = ", ".join(["%s"] * len(matching_med_ids))
+            or_parts.append(f"medicine_id IN ({placeholders})")
+            params.extend(matching_med_ids)
+        clauses.append(f"({' OR '.join(or_parts)})")
 
-    docs, total, pages = await paginate_query(
-        db[Collections.BATCHES],
-        query,
-        sort=[("expiry_date", ASCENDING), ("batch_no", ASCENDING)],
+    rows, total, pages = await paginate_sql(
+        db,
+        Tables.BATCHES,
+        where_clauses=clauses,
+        params=params,
+        order_by="expiry_date ASC, batch_no ASC",
         page=page,
         page_size=page_size,
     )
 
-    risks = await db[Collections.RISKS].find(
-        {},
-        {
-            "facility_id": 1,
-            "medicine_id": 1,
-            "days_of_cover": 1,
-            "level": 1,
-            "stockout_date": 1,
-            "expiry_units": 1,
-        },
-    ).to_list(length=None)
+    risks = await db.fetch_all(
+        f"SELECT facility_id, medicine_id, days_of_cover, level, stockout_date, expiry_units FROM {Tables.RISKS}"
+    )
     risk_map = {
         (str(r["facility_id"]), str(r["medicine_id"])): r
         for r in risks
     }
 
     items: list[InventoryItemResponse] = []
-    for doc in docs:
-        batch = BatchDocument.model_validate(doc)
+    for row in rows:
+        batch = BatchDocument.model_validate(row)
         med = med_info.get(batch.medicine_id, {})
         risk_doc = risk_map.get((batch.facility_id, batch.medicine_id), {})
         stockout_raw = risk_doc.get("stockout_date")
@@ -150,26 +147,41 @@ async def list_inventory(
 async def create_batch(
     payload: BatchCreate,
     current_user: UserDocument = Depends(require_stock_editor),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> BatchResponse:
     """Create a new stock batch (pharmacists scoped to their own facility)."""
     assert_facility_access(current_user, payload.facility_id)
 
-    if await find_doc_by_id(db[Collections.FACILITIES], payload.facility_id) is None:
+    if await find_row_by_id(db, Tables.FACILITIES, payload.facility_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Facility not found")
-    if await find_doc_by_id(db[Collections.MEDICINES], payload.medicine_id) is None:
+    if await find_row_by_id(db, Tables.MEDICINES, payload.medicine_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Medicine not found")
 
-    batch = BatchDocument(**payload.model_dump())
+    batch = BatchDocument(_id=generate_id(), **payload.model_dump())
     try:
-        res = await db[Collections.BATCHES].insert_one(batch.to_mongo())
-    except DuplicateKeyError as exc:
+        created = await db.fetch_one(
+            f"""
+            INSERT INTO {Tables.BATCHES}
+                (id, facility_id, medicine_id, batch_no, quantity, reserved, expiry_date)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            RETURNING *
+            """,
+            (
+                batch.id,
+                batch.facility_id,
+                batch.medicine_id,
+                batch.batch_no,
+                batch.quantity,
+                batch.reserved,
+                batch.expiry_date,
+            ),
+        )
+    except UniqueConstraintError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Batch already exists for this facility and medicine",
         ) from exc
 
-    created = await db[Collections.BATCHES].find_one({"_id": res.inserted_id})
     return BatchResponse.model_validate(created)
 
 
@@ -178,7 +190,7 @@ async def update_batch_stock(
     batch_id: str,
     payload: StockUpdateRequest,
     current_user: UserDocument = Depends(require_stock_editor),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> BatchResponse:
     """Atomically update stock quantity or expiry date on a batch."""
     updated = await update_batch_stock_atomically(db, current_user, batch_id, payload)
@@ -189,7 +201,7 @@ async def update_batch_stock(
 async def upload_inventory_csv(
     file: UploadFile = File(...),
     current_user: UserDocument = Depends(require_stock_editor),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> CsvUploadResponse:
     """Upload batch inventory CSV with row-level validation and idempotent upsert."""
     content = await file.read()
@@ -205,7 +217,7 @@ async def upload_inventory_csv(
 async def upload_consumption_csv(
     file: UploadFile = File(...),
     current_user: UserDocument = Depends(require_stock_editor),
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> CsvUploadResponse:
     """Upload daily consumption CSV with row-level validation and idempotent upsert."""
     content = await file.read()

@@ -1,13 +1,14 @@
 import time
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 
-from app.core.indexes import Collections
+from app.core.indexes import Tables
 from app.services.analysis_service import run_baseline_analysis
 from app.services.forecasting import DailyConsumptionPoint, forecast_series_batch
 from scripts.seed import build_demo_dataset
-from tests.test_forecast_and_risk import _make_db_from_dataset
+from tests.db_test_helper import make_test_db_manager, seed_sqlite_sync
 
 
 def test_short_history_falls_back_to_baseline() -> None:
@@ -64,24 +65,23 @@ def test_xgboost_wins_on_strong_weekday_pattern_and_excludes_oos() -> None:
 
 
 @pytest.mark.anyio
-async def test_demo_analysis_with_xgboost_finishes_under_60s() -> None:
+async def test_demo_analysis_with_xgboost_finishes_under_60s(tmp_path: Path) -> None:
     ds = build_demo_dataset(reference_today=date(2026, 12, 10))
-    db = _make_db_from_dataset(ds)
-    # Add transfers collection required by redistribution step
-    from tests.test_forecast_and_risk import LocalCollection
+    db_file = tmp_path / "xgb_demo.db"
+    seed_sqlite_sync(db_file, ds)
+    mgr = make_test_db_manager(db_file)
+    db = mgr.create_session()
+    try:
+        t0 = time.perf_counter()
+        summary = await run_baseline_analysis(db)
+        elapsed = time.perf_counter() - t0
 
-    db._cols[Collections.TRANSFERS] = LocalCollection([])
-    db._cols[Collections.PROCUREMENT] = LocalCollection([])
+        assert summary.pairs_analyzed == 240
+        assert elapsed < 60.0
+        assert sum(summary.model_counts.values()) == 240
 
-    t0 = time.perf_counter()
-    summary = await run_baseline_analysis(db)
-    elapsed = time.perf_counter() - t0
-
-    assert summary.pairs_analyzed == 240
-    assert elapsed < 60.0
-    assert sum(summary.model_counts.values()) == 240
-
-    # Verify both baseline_error and xgboost_error are stored on demo forecasts
-    forecasts = db[Collections.FORECASTS].docs
-    assert len(forecasts) == 240
-    assert all(f["baseline_error"] is not None for f in forecasts)
+        forecasts = await db.fetch_all(f"SELECT * FROM {Tables.FORECASTS}")
+        assert len(forecasts) == 240
+        assert all(f["baseline_error"] is not None for f in forecasts)
+    finally:
+        await db.close()

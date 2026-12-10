@@ -1,211 +1,26 @@
-import re
-from copy import deepcopy
-from datetime import date, datetime, timezone
+import sqlite3
+from datetime import date
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
-from bson import ObjectId
 from fastapi.testclient import TestClient
-from pymongo import ReturnDocument
-from pymongo.errors import DuplicateKeyError
 
 from app.core.config import settings
 from app.core.database import get_db
-from app.core.indexes import Collections
+from app.core.indexes import Tables
 from app.core.security import hash_password
 from app.main import app
 from app.models import UserRole
-
-
-def _eval_expr(doc: dict[str, Any], expr: dict[str, Any]) -> Any:
-    if "$and" in expr:
-        return all(_eval_expr(doc, sub) for sub in expr["$and"])
-    if "$gte" in expr:
-        left, right = expr["$gte"]
-        return _resolve_operand(doc, left) >= _resolve_operand(doc, right)
-    if "$add" in expr:
-        return sum(_resolve_operand(doc, part) for part in expr["$add"])
-    raise NotImplementedError(f"Unsupported $expr: {expr}")
-
-
-def _resolve_operand(doc: dict[str, Any], operand: Any) -> Any:
-    if isinstance(operand, dict):
-        return _eval_expr(doc, operand)
-    if isinstance(operand, str) and operand.startswith("$"):
-        return doc.get(operand[1:])
-    return operand
-
-
-def _matches_filter(doc: dict[str, Any], query: dict[str, Any]) -> bool:
-    for key, cond in query.items():
-        if key == "$or":
-            if not any(_matches_filter(doc, sub) for sub in cond):
-                return False
-            continue
-        if key == "$expr":
-            if not _eval_expr(doc, cond):
-                return False
-            continue
-
-        val = doc.get(key)
-        if isinstance(cond, dict):
-            if "$regex" in cond:
-                flags = re.IGNORECASE if "i" in cond.get("$options", "") else 0
-                if val is None or re.search(cond["$regex"], str(val), flags) is None:
-                    return False
-            if "$in" in cond and val not in cond["$in"]:
-                return False
-            if "$gt" in cond and (val is None or not (val > cond["$gt"])):
-                return False
-            if "$lte" in cond and (val is None or not (val <= cond["$lte"])):
-                return False
-        else:
-            if val != cond:
-                return False
-    return True
-
-
-class InMemoryCursor:
-    def __init__(self, docs: list[dict[str, Any]]) -> None:
-        self._docs = docs
-
-    def sort(self, sort_spec: list[tuple[str, int]]) -> "InMemoryCursor":
-        for field, direction in reversed(sort_spec):
-            self._docs.sort(key=lambda d: d.get(field), reverse=(direction < 0))
-        return self
-
-    def skip(self, count: int) -> "InMemoryCursor":
-        self._docs = self._docs[count:]
-        return self
-
-    def limit(self, count: int) -> "InMemoryCursor":
-        self._docs = self._docs[:count]
-        return self
-
-    async def to_list(self, length: int | None = None) -> list[dict[str, Any]]:
-        docs = self._docs if length is None else self._docs[:length]
-        return [deepcopy(d) for d in docs]
-
-
-class InMemoryCollection:
-    def __init__(self, initial: list[dict[str, Any]] | None = None, unique_keys: list[tuple[str, ...]] | None = None) -> None:
-        self.docs: list[dict[str, Any]] = [deepcopy(d) for d in (initial or [])]
-        self.unique_keys = unique_keys or []
-
-    def _check_unique(self, candidate: dict[str, Any], ignore_id: Any = None) -> None:
-        for key_fields in self.unique_keys:
-            for existing in self.docs:
-                if ignore_id is not None and existing.get("_id") == ignore_id:
-                    continue
-                if all(existing.get(f) == candidate.get(f) for f in key_fields):
-                    raise DuplicateKeyError(f"Duplicate key on {key_fields}")
-
-    def find(self, query: dict[str, Any] | None = None, projection: dict[str, int] | None = None) -> InMemoryCursor:
-        matched = [deepcopy(d) for d in self.docs if _matches_filter(d, query or {})]
-        if projection:
-            include_keys = {k for k, v in projection.items() if v}
-            include_keys.add("_id")
-            matched = [{k: v for k, v in d.items() if k in include_keys} for d in matched]
-        return InMemoryCursor(matched)
-
-    async def count_documents(self, query: dict[str, Any]) -> int:
-        return sum(1 for d in self.docs if _matches_filter(d, query))
-
-    async def find_one(self, query: dict[str, Any], projection: dict[str, int] | None = None) -> dict[str, Any] | None:
-        for d in self.docs:
-            if _matches_filter(d, query):
-                result = deepcopy(d)
-                if projection:
-                    include_keys = {k for k, v in projection.items() if v}
-                    include_keys.add("_id")
-                    result = {k: v for k, v in result.items() if k in include_keys}
-                return result
-        return None
-
-    async def insert_one(self, doc: dict[str, Any]) -> MagicMock:
-        new_doc = deepcopy(doc)
-        if "_id" not in new_doc or new_doc["_id"] is None:
-            new_doc["_id"] = str(ObjectId())
-        self._check_unique(new_doc)
-        self.docs.append(new_doc)
-        res = MagicMock()
-        res.inserted_id = new_doc["_id"]
-        return res
-
-    async def update_one(self, query: dict[str, Any], update: dict[str, Any], upsert: bool = False) -> MagicMock:
-        res = MagicMock()
-        for idx, doc in enumerate(self.docs):
-            if _matches_filter(doc, query):
-                updated = deepcopy(doc)
-                if "$set" in update:
-                    updated.update(deepcopy(update["$set"]))
-                if "$inc" in update:
-                    for k, delta in update["$inc"].items():
-                        updated[k] = updated.get(k, 0) + delta
-                self._check_unique(updated, ignore_id=doc.get("_id"))
-                self.docs[idx] = updated
-                res.upserted_id = None
-                res.matched_count = 1
-                return res
-
-        res.matched_count = 0
-        if upsert:
-            new_doc = {k: v for k, v in query.items() if not k.startswith("$") and not isinstance(v, dict)}
-            if "$setOnInsert" in update:
-                new_doc.update(deepcopy(update["$setOnInsert"]))
-            if "$set" in update:
-                new_doc.update(deepcopy(update["$set"]))
-            new_doc["_id"] = str(ObjectId())
-            self._check_unique(new_doc)
-            self.docs.append(new_doc)
-            res.upserted_id = new_doc["_id"]
-        else:
-            res.upserted_id = None
-        return res
-
-    async def find_one_and_update(
-        self,
-        query: dict[str, Any],
-        update: dict[str, Any],
-        return_document: ReturnDocument = ReturnDocument.AFTER,
-    ) -> dict[str, Any] | None:
-        for idx, doc in enumerate(self.docs):
-            if _matches_filter(doc, query):
-                before = deepcopy(doc)
-                updated = deepcopy(doc)
-                if "$set" in update:
-                    updated.update(deepcopy(update["$set"]))
-                if "$inc" in update:
-                    for k, delta in update["$inc"].items():
-                        updated[k] = updated.get(k, 0) + delta
-                self._check_unique(updated, ignore_id=doc.get("_id"))
-                self.docs[idx] = updated
-                return deepcopy(updated if return_document == ReturnDocument.AFTER else before)
-        return None
-
-    async def delete_one(self, query: dict[str, Any]) -> MagicMock:
-        res = MagicMock()
-        for idx, doc in enumerate(self.docs):
-            if _matches_filter(doc, query):
-                del self.docs[idx]
-                res.deleted_count = 1
-                return res
-        res.deleted_count = 0
-        return res
-
-
-class InMemoryDB:
-    def __init__(self, collections: dict[str, InMemoryCollection]) -> None:
-        self._collections = collections
-
-    def __getitem__(self, name: str) -> InMemoryCollection:
-        return self._collections[name]
+from tests.db_test_helper import (
+    make_get_db_override,
+    make_test_db_manager,
+    query_sqlite_all,
+    seed_sqlite_sync,
+)
 
 
 @pytest.fixture
-def env_client(monkeypatch):
+def env_client(monkeypatch, tmp_path: Path):
     monkeypatch.setattr(settings, "JWT_SECRET", "test-secret-key-for-mediflow-ai-jwt-signing")
     monkeypatch.setattr(settings, "JWT_ALGORITHM", "HS256")
     monkeypatch.setattr(settings, "JWT_EXPIRE_MINUTES", 60)
@@ -214,144 +29,56 @@ def env_client(monkeypatch):
     today = date.today()
 
     facilities = [
-        {
-            "_id": "fac-central",
-            "name": "Central District Medical Store",
-            "type": "warehouse",
-            "latitude": 28.6139,
-            "longitude": 77.2090,
-            "has_cold_storage": True,
-        },
-        {
-            "_id": "fac-metro",
-            "name": "Metro General Hospital",
-            "type": "hospital",
-            "latitude": 28.6690,
-            "longitude": 77.2280,
-            "has_cold_storage": True,
-        },
-        {
-            "_id": "fac-west",
-            "name": "Westgate Clinic",
-            "type": "clinic",
-            "latitude": 28.5980,
-            "longitude": 77.0420,
-            "has_cold_storage": False,
-        },
-        {
-            "_id": "fac-east",
-            "name": "East Valley Health Center",
-            "type": "health_center",
-            "latitude": 28.6250,
-            "longitude": 77.3850,
-            "has_cold_storage": True,
-        },
+        ("fac-central", "Central District Medical Store", "warehouse", 28.6139, 77.2090, 1),
+        ("fac-metro", "Metro General Hospital", "hospital", 28.6690, 77.2280, 1),
+        ("fac-west", "Westgate Clinic", "clinic", 28.5980, 77.0420, 0),
+        ("fac-east", "East Valley Health Center", "health_center", 28.6250, 77.3850, 1),
     ]
     medicines = [
-        {
-            "_id": "med-amox",
-            "name": "Amoxicillin 500mg",
-            "form": "capsule",
-            "unit": "capsules",
-            "pack_size": 100,
-            "cold_chain": False,
-            "lead_time_days": 7,
-        },
-        {
-            "_id": "med-pcm",
-            "name": "Paracetamol 500mg",
-            "form": "tablet",
-            "unit": "tablets",
-            "pack_size": 100,
-            "cold_chain": False,
-            "lead_time_days": 5,
-        },
-        {
-            "_id": "med-ins",
-            "name": "Insulin Regular 100IU/mL",
-            "form": "vial",
-            "unit": "vials",
-            "pack_size": 10,
-            "cold_chain": True,
-            "lead_time_days": 12,
-        },
-        {
-            "_id": "med-ors",
-            "name": "Oral Rehydration Salts",
-            "form": "sachet",
-            "unit": "sachets",
-            "pack_size": 50,
-            "cold_chain": False,
-            "lead_time_days": 5,
-        },
+        ("med-amox", "Amoxicillin 500mg", "capsule", "capsules", 100, 0, 7),
+        ("med-pcm", "Paracetamol 500mg", "tablet", "tablets", 100, 0, 5),
+        ("med-ins", "Insulin Regular 100IU/mL", "vial", "vials", 10, 1, 12),
+        ("med-ors", "Oral Rehydration Salts", "sachet", "sachets", 50, 0, 5),
     ]
     users = [
-        {
-            "_id": "u-admin",
-            "name": "Admin User",
-            "email": "admin@mediflow.ai",
-            "password_hash": pw_hash,
-            "role": UserRole.ADMIN.value,
-            "facility_id": None,
-        },
-        {
-            "_id": "u-officer",
-            "name": "District Officer",
-            "email": "officer@mediflow.ai",
-            "password_hash": pw_hash,
-            "role": UserRole.DISTRICT_OFFICER.value,
-            "facility_id": None,
-        },
-        {
-            "_id": "u-pharm-metro",
-            "name": "Metro Pharmacist",
-            "email": "pharmacist@mediflow.ai",
-            "password_hash": pw_hash,
-            "role": UserRole.PHARMACIST.value,
-            "facility_id": "fac-metro",
-        },
+        ("u-admin", "Admin User", "admin@mediflow.ai", pw_hash, UserRole.ADMIN.value, None),
+        ("u-officer", "District Officer", "officer@mediflow.ai", pw_hash, UserRole.DISTRICT_OFFICER.value, None),
+        ("u-pharm-metro", "Metro Pharmacist", "pharmacist@mediflow.ai", pw_hash, UserRole.PHARMACIST.value, "fac-metro"),
     ]
     batches = [
-        {
-            "_id": "batch-1",
-            "facility_id": "fac-metro",
-            "medicine_id": "med-amox",
-            "batch_no": "B-M-01",
-            "quantity": 50,
-            "reserved": 15,
-            "expiry_date": datetime(today.year + 1, 1, 15, tzinfo=timezone.utc),
-        },
-        {
-            "_id": "batch-2",
-            "facility_id": "fac-west",
-            "medicine_id": "med-pcm",
-            "batch_no": "B-W-01",
-            "quantity": 120,
-            "reserved": 0,
-            "expiry_date": datetime(today.year, today.month, today.day, tzinfo=timezone.utc),
-        },
+        ("batch-1", "fac-metro", "med-amox", "B-M-01", 50, 15, date(today.year + 1, 1, 15).isoformat()),
+        ("batch-2", "fac-west", "med-pcm", "B-W-01", 120, 0, today.isoformat()),
     ]
 
-    db = InMemoryDB(
-        {
-            Collections.USERS: InMemoryCollection(users, unique_keys=[("email",)]),
-            Collections.FACILITIES: InMemoryCollection(facilities, unique_keys=[("name",)]),
-            Collections.MEDICINES: InMemoryCollection(medicines, unique_keys=[("name",)]),
-            Collections.BATCHES: InMemoryCollection(
-                batches, unique_keys=[("facility_id", "medicine_id", "batch_no")]
-            ),
-            Collections.CONSUMPTION: InMemoryCollection(
-                [], unique_keys=[("facility_id", "medicine_id", "date")]
-            ),
-            Collections.RISKS: InMemoryCollection([]),
-            Collections.SETTINGS: InMemoryCollection([]),
-        }
-    )
+    db_file = tmp_path / "inv_admin.db"
+    seed_sqlite_sync(db_file, None)
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.executemany(
+            f"INSERT INTO {Tables.FACILITIES} (id, name, type, latitude, longitude, has_cold_storage) VALUES (?, ?, ?, ?, ?, ?)",
+            facilities,
+        )
+        conn.executemany(
+            f"INSERT INTO {Tables.MEDICINES} (id, name, form, unit, pack_size, cold_chain, lead_time_days) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            medicines,
+        )
+        conn.executemany(
+            f"INSERT INTO {Tables.USERS} (id, name, email, password_hash, role, facility_id) VALUES (?, ?, ?, ?, ?, ?)",
+            users,
+        )
+        conn.executemany(
+            f"INSERT INTO {Tables.BATCHES} (id, facility_id, medicine_id, batch_no, quantity, reserved, expiry_date) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            batches,
+        )
+        conn.commit()
+    finally:
+        conn.close()
 
-    app.dependency_overrides[get_db] = lambda: db
+    mgr = make_test_db_manager(db_file)
+    app.dependency_overrides[get_db] = make_get_db_override(mgr)
     try:
         with TestClient(app) as client:
-            yield client, db
+            yield client, db_file
     finally:
         app.dependency_overrides.clear()
 
@@ -455,7 +182,7 @@ def test_pharmacist_stock_update_is_atomic_and_enforces_scope(env_client) -> Non
 
 
 def test_csv_uploads_validation_idempotency_and_sample_files(env_client) -> None:
-    client, db = env_client
+    client, db_file = env_client
     admin_hdr = _auth_header(client, "admin@mediflow.ai")
     pharm_hdr = _auth_header(client, "pharmacist@mediflow.ai")
 
@@ -472,7 +199,7 @@ def test_csv_uploads_validation_idempotency_and_sample_files(env_client) -> None
     assert r1.status_code == 200
     assert r1.json()["inserted"] == 5
     assert r1.json()["errors"] == []
-    count_after_first = len(db[Collections.BATCHES].docs)
+    count_after_first = len(query_sqlite_all(db_file, f"SELECT * FROM {Tables.BATCHES}"))
 
     r2 = client.post(
         "/inventory/upload",
@@ -483,7 +210,7 @@ def test_csv_uploads_validation_idempotency_and_sample_files(env_client) -> None
     assert r2.json()["inserted"] == 0
     assert r2.json()["updated"] == 5
     assert r2.json()["errors"] == []
-    assert len(db[Collections.BATCHES].docs) == count_after_first
+    assert len(query_sqlite_all(db_file, f"SELECT * FROM {Tables.BATCHES}")) == count_after_first
 
     # Upload sample consumption CSV twice -> no duplicates on second upload
     c1 = client.post(
@@ -494,7 +221,7 @@ def test_csv_uploads_validation_idempotency_and_sample_files(env_client) -> None
     assert c1.status_code == 200
     assert c1.json()["inserted"] == 5
     assert c1.json()["errors"] == []
-    cons_count = len(db[Collections.CONSUMPTION].docs)
+    cons_count = len(query_sqlite_all(db_file, f"SELECT * FROM {Tables.CONSUMPTION}"))
 
     c2 = client.post(
         "/consumption/upload",
@@ -504,7 +231,7 @@ def test_csv_uploads_validation_idempotency_and_sample_files(env_client) -> None
     assert c2.status_code == 200
     assert c2.json()["inserted"] == 0
     assert c2.json()["updated"] == 5
-    assert len(db[Collections.CONSUMPTION].docs) == cons_count
+    assert len(query_sqlite_all(db_file, f"SELECT * FROM {Tables.CONSUMPTION}")) == cons_count
 
     # Row-level validation errors + pharmacist facility restriction
     mixed_inv_csv = (

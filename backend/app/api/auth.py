@@ -1,9 +1,8 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from pymongo.asynchronous.database import AsyncDatabase
 
 from app.api.deps import get_current_user
-from app.core.database import get_db
-from app.core.indexes import Collections
+from app.core.database import DatabaseSession, get_db
+from app.core.indexes import Tables
 from app.core.security import create_access_token, verify_password
 from app.models import UserDocument
 from app.schemas import LoginRequest, TokenResponse, UserResponse
@@ -14,18 +13,21 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 @router.post("/login", response_model=TokenResponse)
 async def login(
     credentials: LoginRequest,
-    db: AsyncDatabase = Depends(get_db),
+    db: DatabaseSession = Depends(get_db),
 ) -> TokenResponse:
     """Authenticate with email and password and return an expiring JWT."""
-    user_doc = await db[Collections.USERS].find_one({"email": credentials.email})
-    if user_doc is None:
+    user_row = await db.fetch_one(
+        f"SELECT * FROM {Tables.USERS} WHERE email = %s",
+        (credentials.email,),
+    )
+    if user_row is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    user = UserDocument.model_validate(user_doc)
+    user = UserDocument.model_validate(user_row)
     if not verify_password(credentials.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

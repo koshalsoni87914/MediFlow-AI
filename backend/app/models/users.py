@@ -1,6 +1,6 @@
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.models.common import MongoDocument, UserRole, validate_email_address, validate_non_blank
+from app.models.common import DocumentModel, UserRole, validate_email_address, validate_non_blank
 
 
 class UserBase(BaseModel):
@@ -24,7 +24,7 @@ class UserBase(BaseModel):
         return validate_email_address(value)
 
 
-class UserDocument(MongoDocument, UserBase):
-    """MongoDB document model for the `users` collection."""
+class UserDocument(DocumentModel, UserBase):
+    """Database record model for the `users` table."""
 
     password_hash: str = Field(min_length=1)

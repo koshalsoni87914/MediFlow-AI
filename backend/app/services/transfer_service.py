@@ -1,16 +1,13 @@
 from __future__ import annotations
 
-from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
-from bson import ObjectId
 from fastapi import HTTPException, status
-from pymongo import ASCENDING, ReturnDocument
-from pymongo.asynchronous.database import AsyncDatabase
 
 from app.api.deps import assert_facility_access, transfer_scope_filter
-from app.core.indexes import Collections
+from app.core.database import DatabaseSession
+from app.core.indexes import Tables, generate_id
 from app.models import (
     BatchDocument,
     TransferDocument,
@@ -19,13 +16,13 @@ from app.models import (
     UserDocument,
     UserRole,
 )
-from app.models.common import _convert_dates_for_mongo
 from app.schemas.transfers import TransferAction, TransferItemResponse
 from app.services.analysis_service import (
     get_reference_today,
     recalculate_procurement_for_pair,
     recalculate_risk_for_pair,
 )
+from app.services.common import find_row_by_id
 
 ACTION_TRANSITIONS: dict[TransferAction, tuple[TransferStatus, TransferStatus]] = {
     TransferAction.APPROVE: (TransferStatus.PROPOSED, TransferStatus.APPROVED),
@@ -45,53 +42,23 @@ STATUS_PRIORITY: dict[str, int] = {
 }
 
 
-@asynccontextmanager
-async def mongo_transaction(db: AsyncDatabase):
-    """Open an ACID MongoDB session + transaction when a client is attached."""
-    client = getattr(db, "client", None)
-    if client is None or not hasattr(client, "start_session"):
-        yield None
-        return
-
-    async with client.start_session() as session:
-        async with await session.start_transaction():
-            yield session
-
-
-def _session_kw(session: Any) -> dict[str, Any]:
-    return {"session": session} if session is not None else {}
-
-
-async def _find_transfer_by_id(
-    collection: Any,
-    transfer_id: str,
-    session: Any = None,
-) -> dict[str, Any] | None:
-    kw = _session_kw(session)
-    doc = await collection.find_one({"_id": transfer_id}, **kw)
-    if doc is None and ObjectId.is_valid(transfer_id):
-        doc = await collection.find_one({"_id": ObjectId(transfer_id)}, **kw)
-    return doc
-
-
 async def _find_donor_batch(
-    batches_col: Any,
+    db: DatabaseSession,
     from_id: str,
     medicine_id: str,
     batch_id: str | None,
     batch_no: str,
-    session: Any = None,
 ) -> dict[str, Any] | None:
-    kw = _session_kw(session)
     if batch_id:
-        doc = await batches_col.find_one({"_id": batch_id}, **kw)
-        if doc is None and ObjectId.is_valid(batch_id):
-            doc = await batches_col.find_one({"_id": ObjectId(batch_id)}, **kw)
-        if doc is not None:
-            return doc
-    return await batches_col.find_one(
-        {"facility_id": from_id, "medicine_id": medicine_id, "batch_no": batch_no},
-        **kw,
+        row = await db.fetch_one(f"SELECT * FROM {Tables.BATCHES} WHERE id = %s", (batch_id,))
+        if row is not None:
+            return row
+    return await db.fetch_one(
+        f"""
+        SELECT * FROM {Tables.BATCHES}
+        WHERE facility_id = %s AND medicine_id = %s AND batch_no = %s
+        """,
+        (from_id, medicine_id, batch_no),
     )
 
 
@@ -156,7 +123,7 @@ def _assert_action_permission(
 
 
 async def list_transfers(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     current_user: UserDocument,
     *,
     status_filter: TransferStatus | None = None,
@@ -167,56 +134,61 @@ async def list_transfers(
     page_size: int = 50,
 ) -> tuple[list[TransferItemResponse], int, int]:
     """List transfers scoped by role with enrichment and allowed actions."""
-    query: dict[str, Any] = transfer_scope_filter(current_user)
+    scope = transfer_scope_filter(current_user)
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if "$or" in scope and current_user.facility_id:
+        clauses.append("(from_id = %s OR to_id = %s)")
+        params.extend([current_user.facility_id, current_user.facility_id])
+
     if facility_id and facility_id.strip():
         fid = facility_id.strip()
         assert_facility_access(current_user, fid)
-        fac_clause = {"$or": [{"from_id": fid}, {"to_id": fid}]}
-        if "$or" in query:
-            query = {"$and": [query, fac_clause]}
-        else:
-            query = fac_clause
+        clauses.append("(from_id = %s OR to_id = %s)")
+        params.extend([fid, fid])
 
     if status_filter is not None:
-        query["status"] = status_filter.value
+        clauses.append("status = %s")
+        params.append(status_filter.value)
     if medicine_id and medicine_id.strip():
-        query["medicine_id"] = medicine_id.strip()
+        clauses.append("medicine_id = %s")
+        params.append(medicine_id.strip())
 
-    facilities = await db[Collections.FACILITIES].find({}, {"_id": 1, "name": 1}).to_list(length=None)
-    medicines = await db[Collections.MEDICINES].find(
-        {}, {"_id": 1, "name": 1, "unit": 1, "cold_chain": 1}
-    ).to_list(length=None)
-    fac_names = {str(f["_id"]): str(f["name"]) for f in facilities}
-    med_info = {str(m["_id"]): m for m in medicines}
+    facilities = await db.fetch_all(f"SELECT id, name FROM {Tables.FACILITIES}")
+    medicines = await db.fetch_all(f"SELECT id, name, unit, cold_chain FROM {Tables.MEDICINES}")
+    fac_names = {str(f["id"]): str(f["name"]) for f in facilities}
+    med_info = {str(m["id"]): m for m in medicines}
 
-    docs = await db[Collections.TRANSFERS].find(query).to_list(length=None)
+    where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+    rows = await db.fetch_all(f"SELECT * FROM {Tables.TRANSFERS}{where_sql}", params)
 
     if search and search.strip():
         term = search.strip().lower()
-        docs = [
+        rows = [
             d
-            for d in docs
+            for d in rows
             if term in fac_names.get(str(d.get("from_id")), "").lower()
             or term in fac_names.get(str(d.get("to_id")), "").lower()
             or term in str(med_info.get(str(d.get("medicine_id")), {}).get("name", "")).lower()
             or term in str(d.get("reason", "")).lower()
         ]
 
-    docs.sort(
+    rows.sort(
         key=lambda d: (
             STATUS_PRIORITY.get(str(d.get("status")), 99),
             -int(d.get("quantity", 0)),
         )
     )
 
-    total = len(docs)
+    total = len(rows)
     pages = (total + page_size - 1) // page_size if total > 0 else 0
     start = (page - 1) * page_size
-    sliced = docs[start : start + page_size]
+    sliced = rows[start : start + page_size]
 
     items: list[TransferItemResponse] = []
-    for doc in sliced:
-        tr = TransferDocument.model_validate(doc)
+    for row in sliced:
+        tr = TransferDocument.model_validate(row)
         med = med_info.get(tr.medicine_id, {})
         items.append(
             TransferItemResponse(
@@ -234,15 +206,16 @@ async def list_transfers(
 
 
 async def _enrich_transfer(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     current_user: UserDocument,
-    transfer_doc: dict[str, Any],
+    transfer_row: dict[str, Any],
 ) -> TransferItemResponse:
-    tr = TransferDocument.model_validate(transfer_doc)
-    from_fac = await db[Collections.FACILITIES].find_one({"_id": tr.from_id}, {"name": 1})
-    to_fac = await db[Collections.FACILITIES].find_one({"_id": tr.to_id}, {"name": 1})
-    med = await db[Collections.MEDICINES].find_one(
-        {"_id": tr.medicine_id}, {"name": 1, "unit": 1, "cold_chain": 1}
+    tr = TransferDocument.model_validate(transfer_row)
+    from_fac = await db.fetch_one(f"SELECT name FROM {Tables.FACILITIES} WHERE id = %s", (tr.from_id,))
+    to_fac = await db.fetch_one(f"SELECT name FROM {Tables.FACILITIES} WHERE id = %s", (tr.to_id,))
+    med = await db.fetch_one(
+        f"SELECT name, unit, cold_chain FROM {Tables.MEDICINES} WHERE id = %s",
+        (tr.medicine_id,),
     )
     return TransferItemResponse(
         **tr.model_dump(by_alias=True),
@@ -256,7 +229,7 @@ async def _enrich_transfer(
 
 
 async def execute_transfer_action(
-    db: AsyncDatabase,
+    db: DatabaseSession,
     current_user: UserDocument,
     transfer_id: str,
     action: TransferAction,
@@ -267,12 +240,11 @@ async def execute_transfer_action(
     reference_today = await get_reference_today(db)
     now = datetime.now(timezone.utc)
 
-    # Pre-check existence and role permission before opening write transaction
-    initial_doc = await _find_transfer_by_id(db[Collections.TRANSFERS], transfer_id)
-    if initial_doc is None:
+    initial_row = await find_row_by_id(db, Tables.TRANSFERS, transfer_id)
+    if initial_row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transfer not found")
 
-    initial_transfer = TransferDocument.model_validate(initial_doc)
+    initial_transfer = TransferDocument.model_validate(initial_row)
     _assert_action_permission(current_user, initial_transfer, action)
 
     history_entry = TransferHistoryEntry(
@@ -280,71 +252,58 @@ async def execute_transfer_action(
         changed_by=current_user.id,
         note=note.strip() if note and note.strip() else f"Action: {action.value}",
         timestamp=now,
-    ).model_dump()
+    ).model_dump(mode="json")
 
-    updated_transfer_doc: dict[str, Any] | None = None
+    updated_transfer_row: dict[str, Any] | None = None
 
-    async with mongo_transaction(db) as session:
-        kw = _session_kw(session)
-        transfers_col = db[Collections.TRANSFERS]
-        batches_col = db[Collections.BATCHES]
-
-        current_doc = await _find_transfer_by_id(transfers_col, transfer_id, session=session)
-        if current_doc is None:
+    async with db.transaction():
+        current_row = await find_row_by_id(db, Tables.TRANSFERS, transfer_id)
+        if current_row is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Transfer not found")
 
-        current_transfer = TransferDocument.model_validate(current_doc)
+        current_transfer = TransferDocument.model_validate(current_row)
         _assert_action_permission(current_user, current_transfer, action)
 
-        # Atomically claim the transition only if current status matches expected_status
-        updated_transfer_doc = await transfers_col.find_one_and_update(
-            {"_id": current_doc["_id"], "status": expected_status.value},
-            {
-                "$set": {"status": target_status.value},
-                "$push": {"history": history_entry},
-            },
-            return_document=ReturnDocument.AFTER,
-            **kw,
+        new_history = list(current_row.get("history") or []) + [history_entry]
+
+        updated_transfer_row = await db.fetch_one(
+            f"""
+            UPDATE {Tables.TRANSFERS}
+            SET status = %s, history = %s
+            WHERE id = %s AND status = %s
+            RETURNING *
+            """,
+            (target_status.value, new_history, current_row["id"], expected_status.value),
         )
-        if updated_transfer_doc is None:
+        if updated_transfer_row is None:
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Cannot {action.value} transfer in '{current_transfer.status}' state",
             )
 
         if action == TransferAction.APPROVE:
-            today_dt = datetime(
-                reference_today.year, reference_today.month, reference_today.day, tzinfo=timezone.utc
-            )
             for line in current_transfer.batch_lines:
-                batch_doc = await _find_donor_batch(
-                    batches_col,
+                batch_row = await _find_donor_batch(
+                    db,
                     current_transfer.from_id,
                     current_transfer.medicine_id,
                     line.batch_id,
                     line.batch_no,
-                    session=session,
                 )
-                if batch_doc is None:
+                if batch_row is None:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail=f"Donor batch '{line.batch_no}' no longer exists",
                     )
 
-                reserved_batch = await batches_col.find_one_and_update(
-                    {
-                        "_id": batch_doc["_id"],
-                        "expiry_date": {"$gt": today_dt},
-                        "$expr": {
-                            "$gte": [
-                                {"$subtract": ["$quantity", "$reserved"]},
-                                line.quantity,
-                            ]
-                        },
-                    },
-                    {"$inc": {"reserved": line.quantity}},
-                    return_document=ReturnDocument.AFTER,
-                    **kw,
+                reserved_batch = await db.fetch_one(
+                    f"""
+                    UPDATE {Tables.BATCHES}
+                    SET reserved = reserved + %s
+                    WHERE id = %s AND expiry_date > %s AND (quantity - reserved) >= %s
+                    RETURNING *
+                    """,
+                    (line.quantity, batch_row["id"], reference_today, line.quantity),
                 )
                 if reserved_batch is None:
                     raise HTTPException(
@@ -357,25 +316,27 @@ async def execute_transfer_action(
 
         elif action == TransferAction.CANCEL:
             for line in current_transfer.batch_lines:
-                batch_doc = await _find_donor_batch(
-                    batches_col,
+                batch_row = await _find_donor_batch(
+                    db,
                     current_transfer.from_id,
                     current_transfer.medicine_id,
                     line.batch_id,
                     line.batch_no,
-                    session=session,
                 )
-                if batch_doc is None:
+                if batch_row is None:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail=f"Donor batch '{line.batch_no}' not found to release reservation",
                     )
 
-                released = await batches_col.find_one_and_update(
-                    {"_id": batch_doc["_id"], "reserved": {"$gte": line.quantity}},
-                    {"$inc": {"reserved": -line.quantity}},
-                    return_document=ReturnDocument.AFTER,
-                    **kw,
+                released = await db.fetch_one(
+                    f"""
+                    UPDATE {Tables.BATCHES}
+                    SET reserved = reserved - %s
+                    WHERE id = %s AND reserved >= %s
+                    RETURNING *
+                    """,
+                    (line.quantity, batch_row["id"], line.quantity),
                 )
                 if released is None:
                     raise HTTPException(
@@ -385,29 +346,33 @@ async def execute_transfer_action(
 
         elif action == TransferAction.DISPATCH:
             for line in current_transfer.batch_lines:
-                batch_doc = await _find_donor_batch(
-                    batches_col,
+                batch_row = await _find_donor_batch(
+                    db,
                     current_transfer.from_id,
                     current_transfer.medicine_id,
                     line.batch_id,
                     line.batch_no,
-                    session=session,
                 )
-                if batch_doc is None:
+                if batch_row is None:
                     raise HTTPException(
                         status_code=status.HTTP_409_CONFLICT,
                         detail=f"Donor batch '{line.batch_no}' not found for dispatch",
                     )
 
-                deducted = await batches_col.find_one_and_update(
-                    {
-                        "_id": batch_doc["_id"],
-                        "quantity": {"$gte": line.quantity},
-                        "reserved": {"$gte": line.quantity},
-                    },
-                    {"$inc": {"quantity": -line.quantity, "reserved": -line.quantity}},
-                    return_document=ReturnDocument.AFTER,
-                    **kw,
+                deducted = await db.fetch_one(
+                    f"""
+                    UPDATE {Tables.BATCHES}
+                    SET quantity = quantity - %s, reserved = reserved - %s
+                    WHERE id = %s AND quantity >= %s AND reserved >= %s
+                    RETURNING *
+                    """,
+                    (
+                        line.quantity,
+                        line.quantity,
+                        batch_row["id"],
+                        line.quantity,
+                        line.quantity,
+                    ),
                 )
                 if deducted is None:
                     raise HTTPException(
@@ -417,38 +382,41 @@ async def execute_transfer_action(
 
         elif action == TransferAction.RECEIVE:
             for line in current_transfer.batch_lines:
-                existing_recv = await batches_col.find_one(
-                    {
-                        "facility_id": current_transfer.to_id,
-                        "medicine_id": current_transfer.medicine_id,
-                        "batch_no": line.batch_no,
-                    },
-                    **kw,
+                existing_recv = await db.fetch_one(
+                    f"""
+                    SELECT * FROM {Tables.BATCHES}
+                    WHERE facility_id = %s AND medicine_id = %s AND batch_no = %s
+                    """,
+                    (current_transfer.to_id, current_transfer.medicine_id, line.batch_no),
                 )
                 if existing_recv is not None:
-                    await batches_col.update_one(
-                        {"_id": existing_recv["_id"]},
-                        {"$inc": {"quantity": line.quantity}},
-                        **kw,
+                    await db.execute(
+                        f"UPDATE {Tables.BATCHES} SET quantity = quantity + %s WHERE id = %s",
+                        (line.quantity, existing_recv["id"]),
                     )
                 else:
                     expiry = line.expiry_date
                     if expiry is None:
                         donor_batch = await _find_donor_batch(
-                            batches_col,
+                            db,
                             current_transfer.from_id,
                             current_transfer.medicine_id,
                             line.batch_id,
                             line.batch_no,
-                            session=session,
                         )
                         if donor_batch is not None:
                             exp_raw = donor_batch["expiry_date"]
-                            expiry = exp_raw.date() if isinstance(exp_raw, datetime) else exp_raw
+                            if isinstance(exp_raw, datetime):
+                                expiry = exp_raw.date()
+                            elif isinstance(exp_raw, str):
+                                expiry = date.fromisoformat(exp_raw[:10])
+                            else:
+                                expiry = exp_raw
                         else:
                             expiry = reference_today + timedelta(days=180)
 
                     new_batch = BatchDocument(
+                        _id=generate_id(),
                         facility_id=current_transfer.to_id,
                         medicine_id=current_transfer.medicine_id,
                         batch_no=line.batch_no,
@@ -456,12 +424,24 @@ async def execute_transfer_action(
                         reserved=0,
                         expiry_date=expiry,
                     )
-                    await batches_col.insert_one(
-                        _convert_dates_for_mongo(new_batch.to_mongo()),
-                        **kw,
+                    await db.execute(
+                        f"""
+                        INSERT INTO {Tables.BATCHES}
+                            (id, facility_id, medicine_id, batch_no, quantity, reserved, expiry_date)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            new_batch.id,
+                            new_batch.facility_id,
+                            new_batch.medicine_id,
+                            new_batch.batch_no,
+                            new_batch.quantity,
+                            new_batch.reserved,
+                            new_batch.expiry_date,
+                        ),
                     )
 
-    assert updated_transfer_doc is not None
+    assert updated_transfer_row is not None
 
     if action in (TransferAction.APPROVE, TransferAction.CANCEL, TransferAction.RECEIVE):
         await recalculate_risk_for_pair(db, initial_transfer.to_id, initial_transfer.medicine_id)
@@ -469,4 +449,4 @@ async def execute_transfer_action(
         await recalculate_procurement_for_pair(db, initial_transfer.to_id, initial_transfer.medicine_id)
         await recalculate_procurement_for_pair(db, initial_transfer.from_id, initial_transfer.medicine_id)
 
-    return await _enrich_transfer(db, current_user, updated_transfer_doc)
+    return await _enrich_transfer(db, current_user, updated_transfer_row)

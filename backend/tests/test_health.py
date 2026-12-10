@@ -3,20 +3,20 @@ from unittest.mock import AsyncMock
 from fastapi.testclient import TestClient
 
 from app.core.config import Settings
-from app.core.database import mongo_manager
+from app.core.database import db_manager
 from app.main import app
 
 
 def test_health_endpoint_not_configured(monkeypatch) -> None:
     monkeypatch.setattr(
-        mongo_manager,
+        db_manager,
         "check_health",
         AsyncMock(
             return_value={
                 "configured": False,
                 "status": "not_configured",
-                "db_name": "mediflow_ai",
-                "detail": "MONGODB_URI is not set",
+                "db_name": "postgres",
+                "detail": "DATABASE_URL is not set",
             }
         ),
     )
@@ -34,13 +34,13 @@ def test_health_endpoint_not_configured(monkeypatch) -> None:
 
 def test_health_endpoint_connected(monkeypatch) -> None:
     monkeypatch.setattr(
-        mongo_manager,
+        db_manager,
         "check_health",
         AsyncMock(
             return_value={
                 "configured": True,
                 "status": "connected",
-                "db_name": "mediflow_ai",
+                "db_name": "postgres",
                 "detail": None,
             }
         ),
@@ -59,14 +59,14 @@ def test_health_endpoint_connected(monkeypatch) -> None:
 
 def test_health_endpoint_disconnected(monkeypatch) -> None:
     monkeypatch.setattr(
-        mongo_manager,
+        db_manager,
         "check_health",
         AsyncMock(
             return_value={
                 "configured": True,
                 "status": "disconnected",
-                "db_name": "mediflow_ai",
-                "detail": "ServerSelectionTimeoutError",
+                "db_name": "postgres",
+                "detail": "InterfaceError",
             }
         ),
     )
@@ -79,7 +79,7 @@ def test_health_endpoint_disconnected(monkeypatch) -> None:
     assert data["status"] == "degraded"
     assert data["database"]["configured"] is True
     assert data["database"]["status"] == "disconnected"
-    assert data["database"]["detail"] == "ServerSelectionTimeoutError"
+    assert data["database"]["detail"] == "InterfaceError"
 
 
 def test_cors_origins_parses_multiple_and_strips_trailing_slash() -> None:

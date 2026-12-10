@@ -9,8 +9,8 @@ from app.models.analytics import (
     SettingsDocument,
 )
 from app.models.common import (
+    DocumentModel,
     IncomingOrderStatus,
-    MongoDocument,
     RiskLevel,
     TransferStatus,
     UserRole,
@@ -38,6 +38,7 @@ __all__ = [
     "BatchDocument",
     "ConsumptionBase",
     "ConsumptionDocument",
+    "DocumentModel",
     "FacilityBase",
     "FacilityDocument",
     "ForecastBase",
@@ -47,7 +48,6 @@ __all__ = [
     "IncomingOrderStatus",
     "MedicineBase",
     "MedicineDocument",
-    "MongoDocument",
     "ProcurementBase",
     "ProcurementDocument",
     "RiskBase",
